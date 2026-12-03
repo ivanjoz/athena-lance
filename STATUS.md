@@ -72,6 +72,26 @@ código apuntando `control_function` e `ingest_function` al mismo nombre en `con
 
 ## Pendiente
 
+### Escrituras concurrentes por partición y buckets (ADR-017, ADR-018; 2026-12-02)
+- Hecho y probado en local (`cargo test -p lance-service`, `go test ./lancego`, y
+  `lancego/examples/concurrent` con `lance-cli` contra el bucket y DynamoDB): `replace_partitions`
+  toma un lock por partición en vez del lock de tabla, los índices se refrescan después del commit sin
+  hacer fallar la escritura, y `TableDef.Buckets` reparte una tabla en N tablas independientes.
+- [ ] **Desplegar el servicio** (`deploy/deploy.sh`) para ADR-017. `index_lock_wait_seconds` tiene
+  valor por defecto; no hace falta tocar `config.toml`.
+- [ ] **Medir dentro de AWS** la etapa de commit con varios escritores sobre una misma tabla (línea
+  `write stages` del log: `lock_ms`, `commit_ms`, `index_ms`). Desde una estación de trabajo el commit
+  del último de 6 escritores esperó 29 s; en la región debería ser mucho menos.
+- [ ] **Release de lancego** (ADR-018 no necesita deploy) y bump de `go.mod` en smartberry.
+- [ ] **smartberry:** usar `Buckets: 100` con `BucketKey: "cartilla_id"` en la tabla de evaluaciones
+  (`handlers_evaluaciones/datalake/sync-evaluaciones.go`). `Create` crea las 100 tablas: hoy
+  `aws/lance.go` (`tablaLance`) lo llama en cada arranque de proceso, que pasarían a ser 100 llamadas.
+  Las consultas usan el nombre de la tabla (`evaluaciones`), como hoy: el servicio lee solo el
+  bucket de la cartilla filtrada (ADR-019), y la API Trino la muestra como una sola tabla.
+- [ ] **Desplegar el servicio** también para ADR-019 (tabla lógica sobre los buckets). El servicio
+  desplegado hoy ignora el campo `bucket_of`: el `Create` de lancego funciona igual, pero la tabla
+  lógica solo queda registrada cuando se crea o actualiza con el servicio nuevo (`CreateOrUpdate`).
+
 ### Archivo por partición (ADR-012, `docs/plan-archivo-por-particion.md`)
 - Código escrito en el servicio (`write.rs`, `spec.rs`, `compact.rs`, `info.rs`, `control.rs`,
   `ledger.rs`), **sin compilar ni desplegar**. Falta:
@@ -104,6 +124,32 @@ código apuntando `control_function` e `ingest_function` al mismo nombre en `con
 - Carrera a nivel de aplicación: dos `Save` concurrentes del mismo conjunto de filas pueden re-enviar
   la partición del otro (último en escribir gana). El servicio serializa correctamente; evitarlo es
   responsabilidad del backend (un solo proceso por tabla) o comparar hash/versión antes de enviar.
+
+### Limpieza de versiones e índices viejos (medido el 2026-12-02)
+- [ ] **Correr `compact` en cada tabla**, empezando por `san_monitoreos_semana`. En tablas
+  particionadas no fusiona nada: solo ejecuta `cleanup_old_versions` (versiones de más de
+  `service.version_retention_hours` = 24 h) y borra los archivos que ya nadie referencia.
+  - Por qué: la limpieza solo corre dentro de `compact` (`service/src/ops/compact.rs`), y `table_info`
+    dejó de recomendarlo para tablas particionadas (ADR-012), así que nadie lo llama. Hay manifiestos
+    desde el 2026-10-23.
+  - Lo acumulado en el bucket:
+
+    | Tabla | `data` | `_versions` | `_indices` |
+    |---|---|---|---|
+    | `san_monitoreos_semana` | 5,3 GB | 1,3 GB (5.542 obj) | 1.230 GB (18.291 obj) |
+    | `san_monitoreos_detalle` | 4,9 GB | 1,5 GB (5.521 obj) | 8,1 GB |
+    | `meteorologia_mediciones_climaticas` | 1,1 GB | 1,9 GB (11.057 obj) | 0,16 GB |
+    | `meteorologia_resumen_diario` | 0,18 GB | 1,8 GB (11.081 obj) | 0,39 GB |
+    | `car_evaluaciones_detalle` | 0,37 GB | 0,67 GB | 0,07 GB |
+
+  - Los 1,2 TB de `_semana` son 4.494 `page_data.lance` de BTREE (hasta 865 MB cada uno) de la carga
+    masiva del 2026-10-23, anteriores al cambio a ZONEMAP (ADR-016).
+  - Riesgo: en `_semana` son ~16.000 objetos; puede no terminar en una invocación de 900 s. Si corta,
+    volver a llamar con otro `operation_id`. Mientras corre retiene el lock de la tabla.
+  - Verificar después: volver a listar `_versions/` e `_indices/` y comparar con la tabla de arriba;
+    `table_info` debe seguir reportando los cinco ZONEMAP sin fragmentos sin indexar.
+- [ ] **Dejarlo programado a diario** (ver "Compactación periódica" arriba), o separar la limpieza en
+  una op propia que `table_info` sí recomiende para tablas particionadas.
 
 ### Calidad y operación
 - Tests de integración automatizados del servicio (hoy son pruebas manuales con `lance-cli` y el

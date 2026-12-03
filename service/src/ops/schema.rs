@@ -28,7 +28,7 @@ use serde_json::json;
 use crate::app::{App, arrow_schema, load_spec};
 use crate::error::{Error, Result, code};
 use crate::lock::TableLock;
-use crate::ops::control;
+use crate::ops::{buckets, control};
 use crate::ops::info::{self, TableInfo};
 use crate::ops::write::ensure_indexes;
 use crate::protocol::{CreateTable, TableRef};
@@ -60,7 +60,11 @@ pub async fn update_schema(app: &App, req: CreateTable, create_if_missing: bool)
     let lock = app.lock(&req.table, "update_schema", "update_schema").await?;
     let result = update_locked(app, &req.table, schema, spec, keep_storage, create_if_missing, &lock).await;
     lock.release().await;
-    result
+    let result = result?;
+    if let Some(of) = &req.bucket_of {
+        buckets::ensure_marker(app, of, &req.table, &result.table.spec).await?;
+    }
+    Ok(result)
 }
 
 async fn update_locked(
@@ -210,6 +214,13 @@ pub struct DropTableResult {
 /// stay in the ledger until their TTL.
 pub async fn drop_table(app: &App, req: TableRef) -> Result<DropTableResult> {
     validate_table_name(&req.table)?;
+    // A bucketed table: forget the registration; its bucket tables are dropped one by one.
+    if buckets::read_marker(app, &req.table).await?.is_some() {
+        buckets::delete_marker(app, &req.table).await?;
+        app.query.forget(&req.table);
+        tracing::warn!(table = req.table, "bucketed table unregistered");
+        return Ok(DropTableResult { table: req.table, files_deleted: 1 });
+    }
     let lock = app.lock_control(&req.table, "drop_table").await?;
     let result = drop_locked(app, &req.table, &lock).await;
     lock.release().await;

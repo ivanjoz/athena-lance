@@ -9,6 +9,7 @@ pub mod handler;
 pub mod ledger;
 pub mod lock;
 pub mod ops;
+pub mod plock;
 pub mod protocol;
 pub mod spec;
 pub mod trino;

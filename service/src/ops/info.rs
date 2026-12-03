@@ -27,6 +27,7 @@ use crate::app::{App, arrow_schema, load_spec};
 use crate::error::Result;
 use crate::ledger::{self, BatchRecord};
 use crate::lock::{self, LockBody};
+use crate::plock::{self, Lease};
 use crate::ops::compact::{CompactLimits, fragment_bytes, plan_table};
 use crate::ops::control::list_files;
 use crate::ops::write::{PVal, column_pvals};
@@ -152,7 +153,10 @@ pub struct Registry {
 
 #[derive(Debug, Serialize)]
 pub struct Operations {
+    /// The table lock: held by whole-table operations (compact, update_schema, drop_table, ingest).
     pub lock: Option<LockState>,
+    /// Partition writes running now (`holder` is the writer's token). They do not hold `lock`.
+    pub writers: Vec<Lease>,
     pub pending: usize,
     pub failed: usize,
     pub recent: Vec<BatchRecord>,
@@ -216,11 +220,12 @@ pub async fn table_info(app: &App, ds: &Dataset, table: &str, detail: bool) -> R
 
     let lock_path = app.lock_path(table);
     let data_prefix = format!("{}/{table}.lance/data", app.cfg.storage.tables_prefix);
-    let (rows, versions, indices, lock, recent, registry, objects) = futures::try_join!(
+    let (rows, versions, indices, lock, writers, recent, registry, objects) = futures::try_join!(
         async { Ok(ds.count_rows(None).await? as u64) },
         async { Ok(ds.versions().await?) },
         async { Ok(ds.load_indices().await?) },
         lock::read(&app.store, &lock_path),
+        app.leases.list(table, plock::WRITER_PREFIX),
         app.ledger.recent_batches(table, RECENT_BATCHES),
         app.ledger.list_partitions(table),
         list_files(app, &data_prefix),
@@ -338,6 +343,7 @@ pub async fn table_info(app: &App, ds: &Dataset, table: &str, detail: bool) -> R
     let now = lock::now_ms();
     let operations = Operations {
         lock: lock.map(|(body, _)| LockState { held: body.expires_at > now, body }),
+        writers: writers.into_iter().filter(Lease::is_live).collect(),
         pending: recent.iter().filter(|b| b.status == ledger::PENDING).count(),
         failed: recent.iter().filter(|b| b.status == ledger::FAILED).count(),
         recent,

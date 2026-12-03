@@ -68,6 +68,10 @@ pub struct ServiceCfg {
     /// timed-out invoke.
     #[serde(default = "default_control_lock_wait_seconds")]
     pub control_lock_wait_seconds: u64,
+    /// How long a partition write waits for its turn to refresh the indexes after its commit.
+    /// Past it the write still succeeds: its files are read unindexed until the next refresh.
+    #[serde(default = "default_index_lock_wait_seconds")]
+    pub index_lock_wait_seconds: u64,
     pub version_retention_hours: u64,
     pub batch_ttl_days: u64,
 }
@@ -85,6 +89,10 @@ pub struct Compaction {
 }
 
 fn default_control_lock_wait_seconds() -> u64 {
+    60
+}
+
+fn default_index_lock_wait_seconds() -> u64 {
     60
 }
 

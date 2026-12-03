@@ -44,6 +44,10 @@ type Config struct {
 	// deadline. Default 15 minutes.
 	WaitTimeout time.Duration
 
+	// BucketParallelism is how many bucket tables of a table with TableDef.Buckets one call
+	// (Save, Create, Compact …) works on at the same time. Default 8.
+	BucketParallelism int
+
 	// LocalCLI, for development and tests: the path of the service's lance-cli binary. When
 	// set, requests run through it locally instead of invoking Lambda (uploads still go to S3).
 	LocalCLI string
@@ -93,6 +97,9 @@ func (c Config) withDefaults() (Config, error) {
 	}
 	if c.WaitTimeout <= 0 {
 		c.WaitTimeout = DefaultWaitTimeout
+	}
+	if c.BucketParallelism <= 0 {
+		c.BucketParallelism = DefaultBucketParallelism
 	}
 	return c, nil
 }

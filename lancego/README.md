@@ -131,6 +131,55 @@ the table declares a BTREE/BITMAP on it), and Lance skips files only through sca
 filtered by the partition keys reads only those partitions' files. `Compact` never merges files of a
 partitioned table; it only cleans up old versions.
 
+## Concurrent writes and buckets
+
+Writes of **different partitions** of a table run at the same time: the service locks only the
+partitions of each `Save`, not the table (ADR-017). Two saves of the same partition wait for each
+other. They still share the table's manifest and indexes, so every commit and index refresh of the
+table takes its (short) turn.
+
+`TableDef.Buckets` removes that too, for tables with many partitions that are never queried
+together. The partitions are spread over N independent tables, each with its own files, versions,
+indexes and locks (ADR-018):
+
+```go
+var EvaluacionesDef = lancego.TableDef{
+	Name:          "evaluaciones",
+	PartitionKeys: []string{"cartilla_id", "semana"},
+	Buckets:       100,           // tables evaluaciones_00 … evaluaciones_99
+	BucketKey:     "cartilla_id", // default: the first partition key
+}
+evaluaciones, _ := lancego.NewTable[Evaluacion](client, EvaluacionesDef)
+
+evaluaciones.Create(ctx, lancego.CreateOptions{IfNotExists: true}) // creates the 100 tables
+res, _ := evaluaciones.Save(ctx, rows, lancego.SaveOptions{})      // each bucket commits on its own
+
+// Readers see ONE table: a filter on the bucket key reads only its bucket (here _34).
+found, _, _ := evaluaciones.Query(ctx, "SELECT * FROM evaluaciones WHERE cartilla_id = 1234",
+	lancego.QueryOptions{MinVersions: res.Versions()})
+```
+
+- **Bucket of a partition:** an integer key modulo `Buckets` (cartilla 1234 → `_34`), or the FNV-1a
+  hash of a string key modulo `Buckets`. It decides where the rows already are, so `Buckets` and
+  `BucketKey` can't change once the table has data.
+- **Writers see N tables, readers see one** (ADR-019). `Create` registers `evaluaciones` in the
+  service; `Query` and the Trino API (Tableau, DBeaver) use that name. A filter on the bucket key
+  (`=`, `IN`, `OR` of those) reads only its buckets; anything else reads every bucket. The Trino
+  catalog lists `evaluaciones` and hides `evaluaciones_00 … _99`.
+- **Dropping:** `Client.DropTable("evaluaciones")` removes the registration only; drop each bucket
+  table (`Buckets()[i].Name()`) after it.
+- **`Save`** groups the partitions by bucket and saves the buckets in parallel
+  (`Config.BucketParallelism`, default 8). Each bucket is its own commit: if one fails, the others
+  are saved and the error names the bucket table. `SaveResult.Versions()` gives the version of each
+  table written.
+- **`Create`, `UpdateSchema`, `CreateOrUpdate`, `Compact`, `Partitions`, `DeletePartitions`** work on
+  every bucket (or the ones concerned). `Info`, `Describe` and `Stage` are per table: call them on
+  `Buckets()[i]` or `Bucket(value)`.
+- **Batch IDs** of a bucket end in `-b<bucket>`, so `Batch` and `Wait` on the bucketed table find it.
+
+`examples/concurrent` saves from several writers at once, with or without `-buckets`, and checks
+that nothing was lost or duplicated.
+
 ## Schema changes and dropping a table
 
 `Create` never touches an existing table. To follow changes of the row struct, call

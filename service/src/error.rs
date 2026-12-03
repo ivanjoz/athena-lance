@@ -44,6 +44,10 @@ impl std::fmt::Display for Error {
     }
 }
 
+/// So an error of the service can travel through DataFusion (`DataFusionError::External`) and
+/// come back as itself (ops/query.rs `df_error`).
+impl std::error::Error for Error {}
+
 impl From<anyhow::Error> for Error {
     fn from(e: anyhow::Error) -> Self {
         Error::Internal(e)

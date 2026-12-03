@@ -1,17 +1,22 @@
 //! Writes: `ingest` (append, tables without partitions) and `replace_partitions`
 //! (delete + insert of whole partitions in ONE Lance commit, ADR-007).
 //!
-//! Flow, under the table lock:
+//! `ingest` holds the table lock. `replace_partitions` holds only its partitions (plock.rs), so
+//! writes of different partitions of one table run at the same time (ADR-017).
+//!
+//! Flow, under that lock:
 //!   1. ledger says committed -> return it (idempotent retry)
 //!   2. ledger says pending (an earlier attempt died) -> if the commit carrying this batch id
 //!      exists, only finish the ledger
 //!   3. read + validate the staged Arrow files, sort by the sort key, write one file per
-//!      partition (replace_partitions), commit
-//!   4. build/refresh indexes, write the partition registry, mark the batch committed
+//!      partition (replace_partitions), commit, write the partition registry and mark the batch
+//!      committed
+//!   4. build/refresh indexes. A failure here does not fail the batch: its rows are committed
 
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, UInt32Array};
 use arrow::compute::{SortColumn, concat_batches, lexsort_to_indices, take_record_batch};
@@ -24,7 +29,7 @@ use lance::dataset::{CommitBuilder, InsertBuilder, WriteMode, WriteParams};
 use lance::deps::datafusion::logical_expr::Expr;
 use lance::deps::datafusion::prelude::{ident, lit};
 use lance::deps::datafusion::scalar::ScalarValue;
-use lance::index::DatasetIndexExt;
+use lance::index::{DatasetIndexExt, DatasetIndexInternalExt};
 use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::ScalarIndexParams;
 use regex::Regex;
@@ -34,13 +39,20 @@ use serde_json::Value;
 use crate::app::{App, arrow_schema, load_spec};
 use crate::error::{Error, Result, code};
 use crate::ledger::{self, BatchRecord};
+use crate::lock::TableLock;
+use crate::plock::PartitionLease;
 use crate::protocol::{Ingest, PartitionWrite, ReplacePartitions, Source};
 use crate::spec::{TableSpec, schema_diff};
 
 pub const PROP_BATCH_ID: &str = "svc.batch_id";
 pub const PROP_OP: &str = "svc.op";
-/// How far back a retry looks for a commit that already carries its batch id.
-const APPLIED_LOOKBACK_VERSIONS: u64 = 50;
+/// How far back a retry looks for a commit that already carries its batch id. Writers of other
+/// partitions keep committing between an attempt and its retry, so this is many of their writes.
+const APPLIED_LOOKBACK_VERSIONS: u64 = 300;
+
+/// How long a partition write waits for its turn to refresh the indexes before it looks again
+/// whether another writer's refresh already covered its files.
+const INDEX_TURN: Duration = Duration::from_secs(2);
 
 static BATCH_ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_.-]{1,100}$").unwrap());
 
@@ -67,6 +79,25 @@ pub async fn replace_partitions(app: &App, req: ReplacePartitions) -> Result<Wri
     write(app, &req.table, &req.batch_id, "replace_partitions", req.source, Some(req.partitions)).await
 }
 
+/// What a write holds while it runs.
+pub enum WriteGuard<'a> {
+    /// The whole table (`ingest`).
+    Table(&'a TableLock),
+    /// Only its partitions (`replace_partitions`): other partitions of the table are written at
+    /// the same time (plock.rs).
+    Partitions(&'a PartitionLease),
+}
+
+impl WriteGuard<'_> {
+    /// Fails if the lock was lost. Call right before committing.
+    fn check(&self) -> Result<()> {
+        match self {
+            WriteGuard::Table(lock) => lock.check(),
+            WriteGuard::Partitions(lease) => lease.check(),
+        }
+    }
+}
+
 async fn write(
     app: &App,
     table: &str,
@@ -79,10 +110,53 @@ async fn write(
         return Err(Error::api(code::BAD_REQUEST, format!("invalid batch_id {batch_id:?}")));
     }
     let ds = app.open(table).await?;
-    let lock = app.lock(table, batch_id, op).await?;
-    let result = write_locked(app, table, batch_id, op, ds, source, partitions, &lock).await;
-    lock.release().await;
-    result
+    let waiting = Instant::now();
+    match &partitions {
+        None => {
+            let lock = app.lock(table, batch_id, op).await?;
+            let lock_ms = waiting.elapsed().as_millis() as u64;
+            let result = write_locked(app, table, batch_id, op, ds, source, partitions, &WriteGuard::Table(&lock), lock_ms).await;
+            lock.release().await;
+            result
+        }
+        Some(parts) => {
+            let keys = lock_keys(&load_spec(&ds)?, &arrow_schema(&ds), parts)?;
+            let lease = app.partition_lease(table, batch_id, op, &keys).await?;
+            let lock_ms = waiting.elapsed().as_millis() as u64;
+            let result =
+                write_locked(app, table, batch_id, op, ds, source, partitions, &WriteGuard::Partitions(&lease), lock_ms).await;
+            lease.release().await;
+            result
+        }
+    }
+}
+
+/// The lock key of each partition, from its typed values: the same partition gets the same key
+/// whatever key text the client sent. Partition keys never change (update_schema refuses), so
+/// the spec read before taking the locks is good enough.
+fn lock_keys(spec: &TableSpec, schema: &Schema, parts: &[PartitionWrite]) -> Result<Vec<String>> {
+    if spec.partition_keys.is_empty() {
+        return Err(Error::api(code::BAD_REQUEST, "table has no partition_keys; use ingest"));
+    }
+    let mut keys = Vec::with_capacity(parts.len());
+    let mut seen = HashSet::new();
+    for p in parts {
+        if p.values.len() != spec.partition_keys.len() {
+            return Err(Error::api(code::PARTITION_MISMATCH, format!("partition {}: {} values for {} keys", p.key, p.values.len(), spec.partition_keys.len())));
+        }
+        let values = spec
+            .partition_keys
+            .iter()
+            .zip(&p.values)
+            .map(|(k, v)| Ok(pval_from_json(v, schema.field_with_name(k).expect("validated").data_type(), k)?.to_string()))
+            .collect::<Result<Vec<String>>>()?;
+        let key = serde_json::to_string(&values).map_err(anyhow::Error::from)?;
+        if !seen.insert(key.clone()) {
+            return Err(Error::api(code::PARTITION_MISMATCH, format!("partition {} is listed twice", p.key)));
+        }
+        keys.push(key);
+    }
+    Ok(keys)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -94,8 +168,10 @@ async fn write_locked(
     mut ds: Dataset,
     source: Option<Source>,
     partitions: Option<Vec<PartitionWrite>>,
-    lock: &crate::lock::TableLock,
+    guard: &WriteGuard<'_>,
+    lock_ms: u64,
 ) -> Result<WriteResult> {
+    let started = Instant::now();
     // Opened before waiting for the lock: an update_schema may have committed meanwhile, and the
     // staged files are checked against the schema of this version.
     ds.checkout_latest().await?;
@@ -110,35 +186,98 @@ async fn write_locked(
     };
 
     // 1-2. Idempotency.
+    let mut applied_version = None;
     if let Some(prev) = app.ledger.get_batch(table, batch_id).await? {
         if prev.status == ledger::COMMITTED {
             return Ok(WriteResult { batch: prev, already_applied: true, rows_deleted: 0 });
         }
         if prev.status == ledger::PENDING {
-            if let Some(version) = find_applied(&ds, batch_id).await? {
-                tracing::warn!(batch_id, version, "batch was committed but the ledger was not; finishing it");
-                let rows = parts.iter().map(|p| p.rows).sum();
-                return finish(app, table, record, version, version, rows, &parts, 0, true).await;
-            }
+            applied_version = find_applied(&ds, batch_id).await?;
         }
     }
-    app.ledger.put_batch(table, &record).await?;
 
-    // 3-4.
-    match apply(app, ds, batch_id, op, source, partitions.as_deref(), lock).await {
-        Ok(applied) => {
-            finish(app, table, record, applied.data_version, applied.version, applied.rows, &parts, applied.rows_deleted, false)
-                .await
+    // 3. The data commit, and the ledger right after it: the batch is committed from here on.
+    let (mut result, mut ds) = match applied_version {
+        Some(version) => {
+            tracing::warn!(batch_id, version, "batch was committed but the ledger was not; finishing it");
+            let rows = parts.iter().map(|p| p.rows).sum();
+            (finish(app, table, record, version, rows, &parts, 0, true).await?, ds)
         }
-        Err(e) => {
-            record.status = ledger::FAILED.into();
-            record.error = Some((&e.to_api()).into());
-            if let Err(le) = app.ledger.put_batch(table, &record).await {
-                tracing::error!(error = %le, "could not record the failed batch");
+        None => {
+            app.ledger.put_batch(table, &record).await?;
+            match apply(app, ds, batch_id, op, source, partitions.as_deref(), guard).await {
+                Ok(applied) => {
+                    let result = finish(app, table, record, applied.data_version, applied.rows, &parts, applied.rows_deleted, false).await?;
+                    (result, applied.ds)
+                }
+                Err(e) => {
+                    record.status = ledger::FAILED.into();
+                    record.error = Some((&e.to_api()).into());
+                    if let Err(le) = app.ledger.put_batch(table, &record).await {
+                        tracing::error!(error = %le, "could not record the failed batch");
+                    }
+                    return Err(e);
+                }
             }
-            Err(e)
+        }
+    };
+
+    // 4. Indexes, which no longer decide the outcome: the rows are committed and a file no index
+    // covers yet is simply read whole. The next write or compact of the table covers it.
+    let commit_ms = started.elapsed().as_millis() as u64;
+    match refresh_indexes(app, table, batch_id, &mut ds, guard).await {
+        Ok(()) => result.batch.version = ds.version().version,
+        Err(e) => {
+            tracing::error!(table, batch_id, error = %e, "index refresh failed; the batch is committed, its files stay unindexed until the next refresh")
         }
     }
+    // Where the time of a write goes: waiting for its locks, the data commit, the indexes.
+    let index_ms = started.elapsed().as_millis() as u64 - commit_ms;
+    tracing::info!(table, batch_id, lock_ms, commit_ms, index_ms, "write stages");
+    Ok(result)
+}
+
+/// Builds or refreshes the table's indexes after a write. Partition writes run at the same time
+/// and two refreshes of one index conflict in Lance, so they take turns with a lock of their own;
+/// whoever holds it indexes every file committed so far, its own and the others'.
+async fn refresh_indexes(app: &App, table: &str, batch_id: &str, ds: &mut Dataset, guard: &WriteGuard<'_>) -> Result<()> {
+    let spec = load_spec(ds)?;
+    if spec.indexes.is_empty() {
+        return Ok(());
+    }
+    let max_segments = app.cfg.compaction.max_index_segments;
+    match guard {
+        WriteGuard::Table(_) => {
+            ensure_indexes(ds, &spec, max_segments).await?;
+        }
+        WriteGuard::Partitions(_) => {
+            let deadline = Instant::now() + Duration::from_secs(app.cfg.service.index_lock_wait_seconds);
+            loop {
+                // Another writer's refresh may already cover these files: nothing to wait for.
+                ds.checkout_latest().await?;
+                if !indexes_pending(ds, &spec).await? {
+                    return Ok(());
+                }
+                // A short wait for the turn, then look again.
+                let turn = INDEX_TURN.min(deadline.saturating_duration_since(Instant::now()));
+                match app.index_lock(table, batch_id, turn).await {
+                    Ok(lock) => {
+                        let refreshed = async {
+                            ds.checkout_latest().await?;
+                            ensure_indexes(ds, &spec, max_segments).await
+                        }
+                        .await;
+                        lock.release().await;
+                        refreshed?;
+                        return Ok(());
+                    }
+                    Err(Error::Api(e)) if e.code == code::TABLE_BUSY && Instant::now() < deadline => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -147,7 +286,6 @@ async fn finish(
     table: &str,
     mut record: BatchRecord,
     data_version: u64,
-    version: u64,
     rows: u64,
     parts: &[PartitionWrite],
     rows_deleted: u64,
@@ -155,12 +293,30 @@ async fn finish(
 ) -> Result<WriteResult> {
     record.committed_at = chrono::Utc::now().timestamp();
     record.data_version = data_version;
-    record.version = version;
+    // The response carries the version after the index refresh; the ledger keeps the data commit's.
+    record.version = data_version;
     record.rows = rows;
     app.ledger.write_partitions(table, parts, data_version, &record.batch_id, record.committed_at).await?;
     record.status = ledger::COMMITTED.into();
     app.ledger.put_batch(table, &record).await?;
     Ok(WriteResult { batch: record, already_applied, rows_deleted })
+}
+
+/// Whether a refresh has anything to do: a spec index not built yet (once the table has rows) or
+/// files an index does not cover.
+async fn indexes_pending(ds: &Dataset, spec: &TableSpec) -> Result<bool> {
+    let existing = segments_by_index(ds).await?;
+    for ix in &spec.indexes {
+        let name = ix.resolved_name();
+        let pending = match existing.contains_key(&name) {
+            true => !ds.unindexed_fragments(&name).await?.is_empty(),
+            false => ds.count_rows(None).await? > 0,
+        };
+        if pending {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Finds a recent commit whose transaction properties carry this batch id.
@@ -177,8 +333,9 @@ pub async fn find_applied(ds: &Dataset, batch_id: &str) -> Result<Option<u64>> {
 }
 
 struct Applied {
+    /// The table at the data commit.
+    ds: Dataset,
     data_version: u64,
-    version: u64,
     rows: u64,
     rows_deleted: u64,
 }
@@ -190,7 +347,7 @@ async fn apply(
     op: &str,
     source: Option<Source>,
     partitions: Option<&[PartitionWrite]>,
-    lock: &crate::lock::TableLock,
+    guard: &WriteGuard<'_>,
 ) -> Result<Applied> {
     let spec = load_spec(&ds)?;
     let schema = Arc::new(arrow_schema(&ds));
@@ -220,7 +377,27 @@ async fn apply(
     }
     let batch = batch.map(|b| sort(&b, &spec.sort_key)).transpose()?;
 
-    let ds = Arc::new(ds);
+    let props = HashMap::from([(PROP_BATCH_ID.to_string(), batch_id.to_string()), (PROP_OP.to_string(), op.to_string())]);
+    let (ds, rows_deleted) = commit_rows(Arc::new(ds), &spec, &schema, batch, partitions, props, || guard.check()).await?;
+    Ok(Applied { data_version: ds.version().version, ds, rows, rows_deleted })
+}
+
+/// Writes the rows (one file per partition) and commits them, together with the removal of the
+/// replaced partitions' old rows, as ONE Lance commit. Returns the table at that commit and the
+/// rows deleted.
+///
+/// The commit only names the files it adds and the ones it removes, so Lance merges it with
+/// commits other writers made since `ds` was read as long as they touched other files: writers
+/// of different partitions never wait for each other here.
+async fn commit_rows(
+    ds: Arc<Dataset>,
+    spec: &TableSpec,
+    schema: &Schema,
+    batch: Option<RecordBatch>,
+    partitions: Option<&[PartitionWrite]>,
+    props: HashMap<String, String>,
+    check: impl Fn() -> Result<()>,
+) -> Result<(Dataset, u64)> {
     let read_version = ds.version().version;
     let params = WriteParams {
         mode: WriteMode::Append,
@@ -251,7 +428,7 @@ async fn apply(
     let operation = match partitions {
         None => Operation::Append { fragments: new_fragments },
         Some(parts) => {
-            let filter = partitions_expr(&spec, &schema, parts)?;
+            let filter = partitions_expr(spec, schema, parts)?;
             let del = DeleteBuilder::from_expr(ds.clone(), filter).execute_uncommitted().await?;
             rows_deleted = del.num_deleted_rows;
             let Operation::Delete { updated_fragments, deleted_fragment_ids, .. } = del.transaction.operation else {
@@ -270,14 +447,10 @@ async fn apply(
             }
         }
     };
-    let props = HashMap::from([(PROP_BATCH_ID.to_string(), batch_id.to_string()), (PROP_OP.to_string(), op.to_string())]);
     let txn = TransactionBuilder::new(read_version, operation).transaction_properties(Some(Arc::new(props))).build();
-    lock.check()?;
-    let mut ds = CommitBuilder::new(ds).execute(txn).await?;
-    let data_version = ds.version().version;
-
-    ensure_indexes(&mut ds, &spec, app.cfg.compaction.max_index_segments).await?;
-    Ok(Applied { data_version, version: ds.version().version, rows, rows_deleted })
+    check()?;
+    let ds = CommitBuilder::new(ds).execute(txn).await?;
+    Ok((ds, rows_deleted))
 }
 
 /// Reads all source files into one batch with exactly the table schema.
@@ -524,6 +697,10 @@ pub async fn ensure_indexes(ds: &mut Dataset, spec: &TableSpec, max_segments: us
     for ix in &spec.indexes {
         let name = ix.resolved_name();
         if existing.contains(&name) {
+            // Nothing new to cover: another writer's refresh already included these files.
+            if ds.unindexed_fragments(&name).await?.is_empty() {
+                continue;
+            }
             if ix.index_type.eq_ignore_ascii_case("ZONEMAP") {
                 refresh_in_place.push(name);
             } else {
@@ -632,6 +809,152 @@ mod tests {
         let parts = split_by_partition(&b, &keys).unwrap();
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0].num_rows(), 2);
+    }
+
+    fn filial_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("filial_id", DataType::Int32, false),
+            Field::new("productor_id", DataType::Int32, false),
+        ]))
+    }
+
+    fn filial_spec() -> TableSpec {
+        TableSpec {
+            spec_version: 0,
+            partition_keys: vec!["filial_id".into()],
+            sort_key: vec![],
+            indexes: vec![crate::spec::IndexSpec {
+                column: "filial_id".into(),
+                index_type: "ZONEMAP".into(),
+                name: Some("filial_id_zonemap".into()),
+            }],
+            storage_version: String::new(),
+            field_compression: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn filial_rows(filial: i32, rows: i32) -> RecordBatch {
+        RecordBatch::try_new(
+            filial_schema(),
+            vec![Arc::new(Int32Array::from(vec![filial; rows as usize])), Arc::new(Int32Array::from_iter_values(0..rows))],
+        )
+        .unwrap()
+    }
+
+    fn filial_part(filial: i32, rows: u64) -> PartitionWrite {
+        PartitionWrite {
+            key: format!("filial_id={filial}"),
+            values: vec![serde_json::json!(filial)],
+            id: 0,
+            hash: String::new(),
+            records_updated: 0,
+            rows,
+        }
+    }
+
+    async fn count(ds: &Dataset, filter: &str) -> usize {
+        ds.count_rows(Some(filter.into())).await.unwrap()
+    }
+
+    /// Replaces one partition starting from `ds` (which may be behind the table's latest version).
+    async fn replace(ds: &Dataset, filial: i32, rows: i32) -> Result<(Dataset, u64)> {
+        let parts = [filial_part(filial, rows as u64)];
+        commit_rows(
+            Arc::new(ds.clone()),
+            &filial_spec(),
+            &filial_schema(),
+            Some(filial_rows(filial, rows)),
+            Some(&parts),
+            HashMap::new(),
+            || Ok(()),
+        )
+        .await
+    }
+
+    /// The premise of the partition locks (plock.rs): writers that all read the same version
+    /// and replace or create DIFFERENT partitions all commit, with no retry of their own.
+    #[tokio::test]
+    async fn different_partitions_commit_from_the_same_version() {
+        let dir = std::env::temp_dir().join(format!("lance-write-test-{}", uuid::Uuid::new_v4()));
+        let uri = dir.to_str().unwrap().to_string();
+        let empty = arrow::array::RecordBatchIterator::new(Vec::<std::result::Result<RecordBatch, _>>::new(), filial_schema());
+        let mut ds = Dataset::write(empty, &uri, None).await.unwrap();
+        for filial in 1..=3 {
+            ds = replace(&ds, filial, 100).await.unwrap().0;
+        }
+        let spec = filial_spec();
+        ensure_indexes(&mut ds, &spec, 32).await.unwrap();
+        let read_version = ds.version().version;
+
+        // Three writers at `read_version`: two replace a partition, one creates a new one.
+        let (a, b, c) = tokio::join!(replace(&ds, 1, 10), replace(&ds, 2, 20), replace(&ds, 4, 40));
+        assert_eq!((a.unwrap().1, b.unwrap().1, c.unwrap().1), (100, 100, 0), "rows deleted by each");
+
+        ds.checkout_latest().await.unwrap();
+        assert_eq!(ds.version().version, read_version + 3);
+        assert_eq!(count(&ds, "filial_id = 1").await, 10);
+        assert_eq!(count(&ds, "filial_id = 2").await, 20);
+        assert_eq!(count(&ds, "filial_id = 3").await, 100);
+        assert_eq!(count(&ds, "filial_id = 4").await, 40);
+        assert_eq!(ds.get_fragments().len(), 4, "still one file per partition");
+
+        // One refresh covers the files of the three writers; a second one has nothing to do.
+        assert_eq!(ds.unindexed_fragments("filial_id_zonemap").await.unwrap().len(), 3);
+        ensure_indexes(&mut ds, &spec, 32).await.unwrap();
+        assert_eq!(ds.unindexed_fragments("filial_id_zonemap").await.unwrap().len(), 0);
+        let indexed = ds.version().version;
+        ensure_indexes(&mut ds, &spec, 32).await.unwrap();
+        assert_eq!(ds.version().version, indexed, "nothing to refresh commits nothing");
+        assert_eq!(count(&ds, "filial_id = 4").await, 40);
+
+        // A data commit made while the indexes were being refreshed does not conflict with it.
+        let behind = ds.clone();
+        ds = replace(&ds, 3, 30).await.unwrap().0;
+        let mut refreshing = behind;
+        ensure_indexes(&mut refreshing, &spec, 32).await.unwrap();
+        ds.checkout_latest().await.unwrap();
+        assert_eq!(ds.count_rows(None).await.unwrap(), 10 + 20 + 30 + 40);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Why a partition still needs a lock: Lance refuses two replaces of the same existing
+    /// partition, but two writers creating the same NEW partition share no file, both commit
+    /// and the partition is duplicated.
+    #[tokio::test]
+    async fn the_same_partition_needs_the_lock() {
+        let dir = std::env::temp_dir().join(format!("lance-write-test-{}", uuid::Uuid::new_v4()));
+        let uri = dir.to_str().unwrap().to_string();
+        let empty = arrow::array::RecordBatchIterator::new(Vec::<std::result::Result<RecordBatch, _>>::new(), filial_schema());
+        let mut ds = Dataset::write(empty, &uri, None).await.unwrap();
+        ds = replace(&ds, 1, 100).await.unwrap().0;
+
+        let behind = ds.clone();
+        replace(&ds, 1, 10).await.unwrap();
+        assert!(replace(&behind, 1, 20).await.is_err(), "the second replace of an existing partition conflicts");
+
+        replace(&behind, 2, 5).await.unwrap();
+        replace(&behind, 2, 5).await.unwrap();
+        ds.checkout_latest().await.unwrap();
+        assert_eq!(ds.count_rows(Some("filial_id = 2".into())).await.unwrap(), 10, "duplicated without a lock");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn lock_keys_come_from_the_typed_values() {
+        let (spec, schema) = (filial_spec(), filial_schema());
+        // The key text is the client's; the lock key is not.
+        let mut renamed = filial_part(7, 1);
+        renamed.key = "whatever".into();
+        assert_eq!(lock_keys(&spec, &schema, &[filial_part(7, 1)]).unwrap(), lock_keys(&spec, &schema, &[renamed.clone()]).unwrap());
+        assert_eq!(lock_keys(&spec, &schema, &[filial_part(7, 1), filial_part(8, 1)]).unwrap(), [r#"["7"]"#, r#"["8"]"#]);
+
+        let code_of = |r: Result<Vec<String>>| r.unwrap_err().to_api().code;
+        assert_eq!(code_of(lock_keys(&spec, &schema, &[filial_part(7, 1), renamed])), code::PARTITION_MISMATCH);
+        let mut text = filial_part(7, 1);
+        text.values = vec![serde_json::json!("7")];
+        assert_eq!(code_of(lock_keys(&spec, &schema, &[text])), code::PARTITION_MISMATCH);
+        let unpartitioned = TableSpec { partition_keys: vec![], ..filial_spec() };
+        assert_eq!(code_of(lock_keys(&unpartitioned, &schema, &[filial_part(7, 1)])), code::BAD_REQUEST);
     }
 
     #[tokio::test]

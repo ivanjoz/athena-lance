@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ivanjoz/athena-lance/lancego"
+	"github.com/ivanjoz/athena-lance/lancego/examples/exconfig"
 )
 
 type Venta struct {
@@ -59,7 +60,7 @@ func main() {
 	flag.Parse()
 	ctx := context.Background()
 
-	cfg, err := loadConfig()
+	cfg, err := exconfig.Load()
 	if err != nil {
 		log.Fatal(err)
 	}

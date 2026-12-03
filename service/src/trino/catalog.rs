@@ -3,6 +3,9 @@
 //! with the `jdbc` and `metadata` tables the JDBC driver queries. Everything is registered per
 //! query, only for the tables the SQL names; metadata tables are built in memory from the table
 //! list and the cached datasets.
+//!
+//! A bucketed table (ops/buckets.rs) is one table here: `evaluaciones`, never its bucket tables
+//! `evaluaciones_00 … _99`, which are not listed and can't be named.
 
 use std::sync::Arc;
 
@@ -17,8 +20,9 @@ use datafusion::sql::TableReference;
 
 use crate::app::App;
 use crate::error::{Error, Result, code};
-use crate::ops::control::list_tables;
-use crate::ops::query::{df_error, register};
+use crate::ops::buckets::Versions;
+use crate::ops::control::list_logical_tables;
+use crate::ops::query::{Resolved, df_error, register_named, resolve};
 use crate::spec::validate_table_name;
 
 use super::encode::type_name;
@@ -60,6 +64,7 @@ fn classify(r: &TableReference, catalog: &str, schema: &str) -> Result<Target> {
 /// A SessionContext where the SQL's tables resolve: `t`, `default.t`, `lance.default.t`, and the
 /// metadata tables. Unknown names fail with SQL_ERROR before anything is opened.
 pub async fn context(app: &App, sql: &str) -> Result<SessionContext> {
+    let mut inventory: Option<Vec<(String, Option<SchemaRef>)>> = None;
     let cfg = &app.cfg.trino;
     let config = SessionConfig::new()
         .with_default_catalog_and_schema(&cfg.catalog, &cfg.schema)
@@ -85,7 +90,6 @@ pub async fn context(app: &App, sql: &str) -> Result<SessionContext> {
         }
     }
 
-    let mut inventory: Option<Vec<(String, Option<SchemaRef>)>> = None;
     let system = Arc::new(MemoryCatalogProvider::new());
     let (jdbc, metadata, info) = (
         Arc::new(MemorySchemaProvider::new()),
@@ -95,8 +99,10 @@ pub async fn context(app: &App, sql: &str) -> Result<SessionContext> {
     for target in &targets {
         match target {
             Target::Service(name) => {
-                let ds = app.query.dataset(app, name, None).await?;
-                register(&ctx, name, ds)?;
+                if hidden_bucket(app, name).await? {
+                    return Err(Error::api(code::TABLE_NOT_FOUND, format!("table {name:?} does not exist")));
+                }
+                register_named(app, &ctx, name, &Default::default(), &Versions::default()).await?;
             }
             Target::Jdbc(name) | Target::Metadata(name) | Target::InfoSchema(name) => {
                 let with_columns = name == "columns";
@@ -133,15 +139,34 @@ pub async fn context(app: &App, sql: &str) -> Result<SessionContext> {
     Ok(ctx)
 }
 
-/// Every table of the service, with its schema when columns are needed.
+/// Whether `name` is a bucket table of a bucketed table (`<table>_<digits>`), which Trino
+/// clients see only through that table.
+async fn hidden_bucket(app: &App, name: &str) -> Result<bool> {
+    let Some((table, digits)) = name.rsplit_once('_') else { return Ok(false) };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(false);
+    }
+    Ok(match resolve(app, table, None).await {
+        Ok(Resolved::Bucketed(spec)) => crate::ops::buckets::is_bucket_of(name, table, spec.buckets),
+        _ => false,
+    })
+}
+
+/// Every table of the service as Trino clients see it, with its schema when columns are needed.
 async fn load_inventory(app: &App, with_columns: bool) -> Result<Vec<(String, Option<SchemaRef>)>> {
     let mut out = Vec::new();
-    for entry in list_tables(app).await? {
+    for table in list_logical_tables(app).await? {
         let schema = match with_columns {
-            true => Some(Arc::new(Schema::from(app.query.dataset(app, &entry.table, None).await?.schema()))),
+            true => Some(match resolve(app, &table, None).await? {
+                Resolved::Table(ds) => Arc::new(Schema::from(ds.schema())),
+                Resolved::Bucketed(spec) => {
+                    let first = crate::ops::buckets::bucket_name(&table, spec.buckets, 0);
+                    Arc::new(Schema::from(app.query.dataset(&first, None).await?.schema()))
+                }
+            }),
             false => None,
         };
-        out.push((entry.table, schema));
+        out.push((table, schema));
     }
     Ok(out)
 }

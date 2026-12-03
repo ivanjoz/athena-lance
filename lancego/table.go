@@ -28,6 +28,15 @@ type TableDef struct {
 	SortKey []string
 	// Indexes are added to the ones declared with index=<type> tags.
 	Indexes []IndexSpec
+	// Buckets spreads the partitions over this many independent Lance tables, named
+	// <Name>_00 … <Name>_99 (for 100): each has its own files, versions, indexes and locks,
+	// so a write in one bucket never reads, rewrites or waits for another. For tables with
+	// many partitions that are never queried together. 0 = one table. It can't change once
+	// there is data: the bucket of a partition is where its rows already are.
+	Buckets int
+	// BucketKey is the partition key whose value picks the bucket (an integer modulo
+	// Buckets, or the hash of a string). Empty = the first of PartitionKeys.
+	BucketKey string
 }
 
 // Table is a typed handle on a Lance table whose rows are T.
@@ -41,6 +50,14 @@ type Table[T any] struct {
 	// HashFunc computes a partition's hash in Save. Nil = DefaultHash. It must not depend
 	// on row order if the source can return rows in a different order.
 	HashFunc func(rows []T) uint64
+
+	// With TableDef.Buckets (bucket.go): the bucket tables and the position of the bucket
+	// key in PartitionKeys. A bucket table itself has none, and ends its batch IDs with
+	// batchSuffix so a batch ID tells which bucket it was sent to.
+	buckets     []*Table[T]
+	bucketPos   int
+	batchSuffix string
+	bucketOf    *bucketOf // in a bucket table: the bucketed table it belongs to
 }
 
 // NewTable returns a handle for the table declared by def, with rows of type T. It
@@ -65,6 +82,11 @@ func NewTable[T any](c *Client, def TableDef) (*Table[T], error) {
 	for _, name := range append(append([]string(nil), t.sortKey...), indexColumns(def.Indexes)...) {
 		if l.schema.FieldIndices(name) == nil {
 			return nil, fmt.Errorf("lancego: table %s: %q is not a column", def.Name, name)
+		}
+	}
+	if def.Buckets != 0 || def.BucketKey != "" {
+		if err := t.initBuckets(); err != nil {
+			return nil, err
 		}
 	}
 	return t, nil
@@ -94,7 +116,11 @@ type CreateOptions struct {
 
 // Create asks lance-control to create the table from T's schema, sort key and indexes.
 // It never changes an existing table: UpdateSchema does, Client.DropTable deletes it.
+// With Buckets it creates every bucket table.
 func (t *Table[T]) Create(ctx context.Context, opts CreateOptions) (*CreateTableResult, error) {
+	if t.buckets != nil {
+		return t.createBuckets(ctx, opts)
+	}
 	req, err := t.createRequest("create_table", opts)
 	if err != nil {
 		return nil, err
@@ -126,6 +152,9 @@ func (t *Table[T]) CreateOrUpdate(ctx context.Context, opts CreateOptions) (*Upd
 // updateSchema runs on the ingest function: building the indexes of new columns reads the
 // whole table.
 func (t *Table[T]) updateSchema(ctx context.Context, op string, opts CreateOptions) (*UpdateSchemaResult, error) {
+	if t.buckets != nil {
+		return t.updateBuckets(ctx, op, opts)
+	}
 	req, err := t.createRequest(op, opts)
 	if err != nil {
 		return nil, err
@@ -151,6 +180,7 @@ func (t *Table[T]) createRequest(op string, opts CreateOptions) (*createTableReq
 		Indexes:        t.indexes,
 		StorageVersion: opts.StorageVersion,
 		IfNotExists:    opts.IfNotExists,
+		BucketOf:       t.bucketOf,
 	}
 	if len(t.layout.fieldCompression) > 0 {
 		req.FieldCompression = t.layout.fieldCompression
@@ -160,6 +190,9 @@ func (t *Table[T]) createRequest(op string, opts CreateOptions) (*createTableReq
 
 // Describe returns the table descriptor from lance-control.
 func (t *Table[T]) Describe(ctx context.Context) (json.RawMessage, error) {
+	if t.buckets != nil {
+		return nil, t.errBucketed("Describe")
+	}
 	return t.c.DescribeTable(ctx, t.def.Name)
 }
 
@@ -194,6 +227,9 @@ var batchIDRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,100}$`)
 func (t *Table[T]) Stage(ctx context.Context, rows []T, opts InsertOptions) (*StagedBatch, error) {
 	if len(rows) == 0 {
 		return nil, fmt.Errorf("lancego: no rows to insert")
+	}
+	if t.buckets != nil {
+		return nil, t.errBucketed("Stage")
 	}
 	cfg := t.c.cfg
 	batchID := opts.BatchID
@@ -259,6 +295,9 @@ func (t *Table[T]) Ingest(ctx context.Context, staged *StagedBatch) (*BatchStatu
 
 // Info returns the table status (see Client.TableInfo).
 func (t *Table[T]) Info(ctx context.Context, detail bool) (*TableInfo, error) {
+	if t.buckets != nil {
+		return nil, t.errBucketed("Info")
+	}
 	return t.c.TableInfo(ctx, t.def.Name, detail)
 }
 
@@ -274,7 +313,11 @@ type CompactOptions struct {
 // table lock, so it never runs at the same time as a write to the same table. If
 // result.More is true, more files were eligible than MaxTasks groups: call it again.
 // It also removes versions older than the service retention (and the files only they use).
+// With Buckets it runs on every bucket table and adds the results up.
 func (t *Table[T]) Compact(ctx context.Context, opts CompactOptions) (*CompactResult, error) {
+	if t.buckets != nil {
+		return t.compactBuckets(ctx, opts)
+	}
 	if opts.MaxFileMB < 0 || opts.MaxFiles < 0 || opts.MaxTasks < 0 {
 		return nil, fmt.Errorf("lancego: compaction limits must not be negative")
 	}

@@ -73,6 +73,11 @@ lock_wait_seconds = 300
 # The same wait for create_table and drop_table, which run on the control function:
 # it must end before that function's timeout (120 s) so the caller gets TABLE_BUSY.
 control_lock_wait_seconds = 60
+# Writes of a partitioned table do not take the table lock: each holds only its partitions (in
+# the ledger table), so different partitions are written at the same time. After its commit a
+# write waits this long for its turn to refresh the indexes; past it the write still succeeds and
+# its files are read unindexed until the next refresh.
+index_lock_wait_seconds = 60
 # Old table versions are kept this long (readers mid-query, time travel), then cleaned up.
 version_retention_hours = 24
 # Batch records in the ledger expire after this many days (DynamoDB TTL).

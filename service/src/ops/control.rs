@@ -18,6 +18,7 @@ use serde::Serialize;
 use crate::app::{App, arrow_schema, load_spec};
 use crate::error::{Error, Result, code};
 use crate::ledger::{BatchRecord, PartitionRecord};
+use crate::ops::buckets;
 use crate::ops::info::{self, TableInfo};
 use crate::protocol::{BatchRef, CreateTable, TableInfoReq, TableRef};
 use crate::spec::{SPEC_CONFIG_KEY, TableSpec, schema_diff, validate, validate_table_name};
@@ -33,6 +34,14 @@ pub struct CreateTableResult {
 
 pub async fn create_table(app: &App, req: CreateTable) -> Result<CreateTableResult> {
     let (schema, spec) = requested(&req)?;
+    let result = create_unregistered(app, &req, schema, spec.clone()).await?;
+    if let Some(of) = &req.bucket_of {
+        buckets::ensure_marker(app, of, &req.table, &spec).await?;
+    }
+    Ok(result)
+}
+
+async fn create_unregistered(app: &App, req: &CreateTable, schema: Arc<Schema>, spec: TableSpec) -> Result<CreateTableResult> {
     // A table that already exists as requested is answered without the lock: clients call
     // create_table if_not_exists before writing, and waiting there behind a long write made the
     // control function time out (docs/escrituras-concurrentes-y-costo-de-indices.md). Reading a
@@ -57,6 +66,9 @@ pub async fn create_table(app: &App, req: CreateTable) -> Result<CreateTableResu
 /// The schema (with its compression metadata) and the validated spec a create_table body asks for.
 pub fn requested(req: &CreateTable) -> Result<(Arc<Schema>, TableSpec)> {
     validate_table_name(&req.table)?;
+    if req.bucket_of.as_ref().is_some_and(|of| of.table == req.table) {
+        return Err(Error::api(code::BAD_REQUEST, "a table can't be a bucket of itself"));
+    }
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(&req.schema_ipc_b64)
         .map_err(|e| Error::api(code::BAD_REQUEST, format!("schema_ipc_b64: {e}")))?;
@@ -149,15 +161,42 @@ pub struct TableEntry {
 }
 
 pub async fn list_tables(app: &App) -> Result<Vec<TableEntry>> {
+    Ok(list_all_tables(app).await?.into_iter().map(|table| TableEntry { table }).collect())
+}
+
+/// The tables readers see: the tables, with the bucket tables of every bucketed table replaced
+/// by that table (ops/buckets.rs). Sorted by name.
+pub async fn list_logical_tables(app: &App) -> Result<Vec<String>> {
     let prefix = Path::from(app.cfg.storage.tables_prefix.as_str());
     let listing = app.store.list_with_delimiter(Some(&prefix)).await?;
-    let mut out: Vec<TableEntry> = listing
-        .common_prefixes
-        .iter()
-        .filter_map(|p| p.filename()?.strip_suffix(".lance").map(|t| TableEntry { table: t.to_string() }))
+    let mut bucketed = Vec::new();
+    for object in &listing.objects {
+        if let Some(table) = object.location.filename().and_then(buckets::marker_table) {
+            if let Some(spec) = buckets::read_marker(app, table).await? {
+                bucketed.push((table.to_string(), spec.buckets));
+            }
+        }
+    }
+    let mut out: Vec<String> = dataset_names(&listing)
+        .filter(|t| !bucketed.iter().any(|(b, n)| buckets::is_bucket_of(t, b, *n)))
+        .chain(bucketed.iter().map(|(b, _)| b.clone()))
         .collect();
-    out.sort_by(|a, b| a.table.cmp(&b.table));
+    out.sort();
+    out.dedup();
     Ok(out)
+}
+
+/// Every table in storage, bucket tables included. Sorted by name.
+async fn list_all_tables(app: &App) -> Result<Vec<String>> {
+    let prefix = Path::from(app.cfg.storage.tables_prefix.as_str());
+    let listing = app.store.list_with_delimiter(Some(&prefix)).await?;
+    let mut out: Vec<String> = dataset_names(&listing).collect();
+    out.sort();
+    Ok(out)
+}
+
+fn dataset_names(listing: &object_store::ListResult) -> impl Iterator<Item = String> + '_ {
+    listing.common_prefixes.iter().filter_map(|p| p.filename()?.strip_suffix(".lance").map(str::to_string))
 }
 
 #[derive(Debug, Serialize)]

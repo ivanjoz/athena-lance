@@ -34,13 +34,26 @@ type SaveResult struct {
 }
 
 // Version is the table version after the last batch, for QueryOptions.MinVersions
-// (0 when nothing was committed, e.g. with NoWait or no changes).
+// (0 when nothing was committed, e.g. with NoWait or no changes). With Buckets every bucket
+// table has its own versions: use Versions.
 func (r *SaveResult) Version() int64 {
 	var v int64
 	for _, b := range r.Batches {
 		v = max(v, b.Version, b.DataVersion)
 	}
 	return v
+}
+
+// Versions is, per table written, its version after the last batch: ready to pass as
+// QueryOptions.MinVersions. With Buckets the tables are the bucket tables.
+func (r *SaveResult) Versions() map[string]int64 {
+	out := map[string]int64{}
+	for _, b := range r.Batches {
+		if v := max(b.Version, b.DataVersion); v > out[b.Table] {
+			out[b.Table] = v
+		}
+	}
+	return out
 }
 
 // Save writes rows partition by partition, like SaveRecordsToParquet in the smartberry
@@ -61,6 +74,15 @@ func (t *Table[T]) Save(ctx context.Context, rows []T, opts SaveOptions) (*SaveR
 	if hashFn == nil {
 		hashFn = DefaultHash[T]
 	}
+	if t.buckets != nil {
+		return t.saveBuckets(ctx, groups, opts, hashFn)
+	}
+	return t.saveGroups(ctx, groups, opts, hashFn)
+}
+
+// saveGroups is Save for the partitions of one table: it skips the ones the registry already
+// has with the same hash and sends the rest.
+func (t *Table[T]) saveGroups(ctx context.Context, groups []*partitionGroup[T], opts SaveOptions, hashFn func([]T) uint64) (*SaveResult, error) {
 	var registry map[string]PartitionInfo
 	if !opts.Force {
 		parts, err := t.Partitions(ctx)
@@ -107,6 +129,8 @@ func (t *Table[T]) Save(ctx context.Context, rows []T, opts SaveOptions) (*SaveR
 
 // DeletePartitions removes whole partitions (all their rows) in one atomic commit.
 // Each partition is given as its values in PartitionKeys order, e.g. {1, "2026-10-01"}.
+// With Buckets it is one commit per bucket table, not atomic across them; the status returned
+// is the last bucket's.
 func (t *Table[T]) DeletePartitions(ctx context.Context, partitions ...[]any) (*BatchStatus, error) {
 	if len(t.def.PartitionKeys) == 0 {
 		return nil, fmt.Errorf("lancego: table %s has no PartitionKeys", t.def.Name)
@@ -124,7 +148,31 @@ func (t *Table[T]) DeletePartitions(ctx context.Context, partitions ...[]any) (*
 		}
 		batch = append(batch, pendingPartition[T]{write: partitionWrite{Key: key, Values: typed}})
 	}
-	return t.sendPartitions(ctx, batch, true)
+	if t.buckets == nil {
+		return t.sendPartitions(ctx, batch, true)
+	}
+	byBucket := map[int][]pendingPartition[T]{}
+	var which []int
+	for _, p := range batch {
+		i := bucketIndex(p.write.Values[t.bucketPos], len(t.buckets))
+		if byBucket[i] == nil {
+			which = append(which, i)
+		}
+		byBucket[i] = append(byBucket[i], p)
+	}
+	statuses := make([]*BatchStatus, len(t.buckets))
+	err := t.eachBucket(ctx, which, func(i int, b *Table[T]) error {
+		var err error
+		statuses[i], err = b.sendPartitions(ctx, byBucket[i], true)
+		return err
+	})
+	var last *BatchStatus
+	for _, i := range which {
+		if statuses[i] != nil {
+			last = statuses[i]
+		}
+	}
+	return last, err
 }
 
 // DeletePartitions removes whole partitions of a table without a typed Table, for callers
@@ -202,6 +250,9 @@ func keyValues(key string) ([]string, error) {
 // Partitions returns the registry: every partition with its hash, partition ID, row count,
 // and the unix time and Lance version of its last committed write.
 func (t *Table[T]) Partitions(ctx context.Context) ([]PartitionInfo, error) {
+	if t.buckets != nil {
+		return t.partitionsOfBuckets(ctx)
+	}
 	var out struct {
 		Partitions []PartitionInfo `json:"partitions"`
 	}
@@ -211,7 +262,14 @@ func (t *Table[T]) Partitions(ctx context.Context) ([]PartitionInfo, error) {
 
 // Batch returns the current status of a write batch.
 func (t *Table[T]) Batch(ctx context.Context, batchID string) (*BatchStatus, error) {
-	var out BatchStatus
+	if t.buckets != nil {
+		b, err := t.bucketOfBatch(batchID)
+		if err != nil {
+			return nil, err
+		}
+		return b.Batch(ctx, batchID)
+	}
+	out := BatchStatus{Table: t.def.Name}
 	req := batchRequest{Op: "get_batch", Table: t.def.Name, BatchID: batchID}
 	if err := t.c.invoke(ctx, t.c.cfg.ControlFunction, req, &out); err != nil {
 		return nil, err
@@ -281,7 +339,7 @@ func splitBatches[T any](parts []pendingPartition[T], maxRows int) [][]pendingPa
 // sendPartitions stages the rows of a batch (if any) and sends replace_partitions; with
 // wait it returns the committed status.
 func (t *Table[T]) sendPartitions(ctx context.Context, batch []pendingPartition[T], wait bool) (*BatchStatus, error) {
-	batchID := newBatchID()
+	batchID := newBatchID() + t.batchSuffix
 	req := replacePartitionsRequest{Op: "replace_partitions", Table: t.def.Name, BatchID: batchID}
 	var rows []T
 	for _, p := range batch {
@@ -301,14 +359,14 @@ func (t *Table[T]) sendPartitions(ctx context.Context, batch []pendingPartition[
 		if err := t.c.write(ctx, req, nil, true); err != nil {
 			return nil, fmt.Errorf("lancego: sending batch %s: %w", batchID, err)
 		}
-		return &BatchStatus{BatchID: batchID, Status: BatchPending}, nil
+		return &BatchStatus{Table: t.def.Name, BatchID: batchID, Status: BatchPending}, nil
 	}
-	var st BatchStatus
+	st := BatchStatus{Table: t.def.Name}
 	if err := t.c.write(ctx, req, &st, false); err != nil {
 		var apiErr *APIError
 		if errors.As(err, &apiErr) {
 			// The service rejected the batch: nothing of it was committed.
-			return &BatchStatus{BatchID: batchID, Status: BatchFailed, Error: apiErr}, fmt.Errorf("%w: %s: %w", ErrBatchFailed, batchID, err)
+			return &BatchStatus{Table: t.def.Name, BatchID: batchID, Status: BatchFailed, Error: apiErr}, fmt.Errorf("%w: %s: %w", ErrBatchFailed, batchID, err)
 		}
 		return nil, fmt.Errorf("lancego: batch %s (outcome unknown, check Batch): %w", batchID, err)
 	}

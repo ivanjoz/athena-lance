@@ -6,6 +6,9 @@
 //! re-checked for a newer version after `query.freshness_seconds`, or right away when the
 //! request names a minimum version for it (the one `Save` confirmed).
 //!
+//! A name that is not a table but a registered bucketed table (ops/buckets.rs) resolves to a table
+//! that reads its bucket tables, so readers see one table.
+//!
 //! Results are cached in the bucket (`query_cache`): a request whose result is cached and young
 //! enough is answered without planning or running anything.
 
@@ -29,9 +32,10 @@ use lance_io::utils::tracking_store::IOTracker;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::buckets::{self, BucketSpec, BucketedTable, Versions};
 use super::query_cache::Lookup;
-use crate::app::App;
-use crate::config::QueryCfg;
+use crate::app::{App, open_table};
+use crate::config::Config;
 use crate::error::{Error, Result, code};
 use crate::protocol::Query;
 use crate::spec::validate_table_name;
@@ -40,11 +44,17 @@ use crate::spec::validate_table_name;
 const LOCAL_MEMORY_MB: u64 = 2048;
 
 pub struct QueryEngine {
+    /// Its own copy of what opening a table needs: the tables of a query hold the engine, and
+    /// open their bucket tables with it after `prepare` returned.
+    cfg: Config,
+    session: Arc<lance::session::Session>,
     pub(crate) runtime: Arc<RuntimeEnv>,
     pub(crate) io: IOTracker,
     /// The same allocation on every open: Lance keys its object store cache by this pointer.
     io_wrapper: Arc<dyn WrappingObjectStore>,
     datasets: Mutex<HashMap<String, Cached>>,
+    /// The bucketed tables seen (ops/buckets.rs), re-read after `query.freshness_seconds`.
+    bucketed: Mutex<HashMap<String, (BucketSpec, Instant)>>,
     pub(crate) warm: AtomicBool,
 }
 
@@ -55,27 +65,30 @@ struct Cached {
 }
 
 impl QueryEngine {
-    pub fn new(cfg: &QueryCfg) -> anyhow::Result<Self> {
+    pub fn new(cfg: &Config, session: Arc<lance::session::Session>) -> anyhow::Result<Self> {
         let memory_mb = std::env::var("AWS_LAMBDA_FUNCTION_MEMORY_SIZE")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(LOCAL_MEMORY_MB);
-        let pool_bytes = (memory_mb as f64 * cfg.memory_fraction) as usize * 1024 * 1024;
+        let pool_bytes = (memory_mb as f64 * cfg.query.memory_fraction) as usize * 1024 * 1024;
         let runtime = RuntimeEnvBuilder::new().with_memory_limit(pool_bytes, 1.0).build_arc()?;
         let io = IOTracker::default();
         Ok(QueryEngine {
+            cfg: cfg.clone(),
+            session,
             runtime,
             io_wrapper: Arc::new(io.clone()),
             io,
             datasets: Mutex::new(HashMap::new()),
+            bucketed: Mutex::new(HashMap::new()),
             warm: AtomicBool::new(false),
         })
     }
 
     /// The table at its latest version, from the cache while it is fresh enough.
-    pub(crate) async fn dataset(&self, app: &App, table: &str, min_version: Option<u64>) -> Result<Arc<Dataset>> {
+    pub(crate) async fn dataset(&self, table: &str, min_version: Option<u64>) -> Result<Arc<Dataset>> {
         let cached = self.datasets.lock().unwrap().get(table).cloned();
-        let max_age = Duration::from_secs(app.cfg.query.freshness_seconds);
+        let max_age = Duration::from_secs(self.cfg.query.freshness_seconds);
         let ds = match cached {
             Some(c) if c.checked.elapsed() < max_age && min_version.is_none_or(|v| c.ds.version().version >= v) => {
                 return Ok(c.ds);
@@ -96,10 +109,10 @@ impl QueryEngine {
                 // Dropped: opening it again reports TABLE_NOT_FOUND.
                 Err(_) => {
                     self.forget(table);
-                    Arc::new(self.open(app, table).await?)
+                    Arc::new(self.open(table).await?)
                 }
             },
-            None => Arc::new(self.open(app, table).await?),
+            None => Arc::new(self.open(table).await?),
         };
         let version = ds.version().version;
         self.datasets.lock().unwrap().insert(table.to_string(), Cached { ds: ds.clone(), checked: Instant::now() });
@@ -114,14 +127,35 @@ impl QueryEngine {
         Ok(ds)
     }
 
-    async fn open(&self, app: &App, table: &str) -> Result<Dataset> {
+    async fn open(&self, table: &str) -> Result<Dataset> {
         let params = ObjectStoreParams { object_store_wrapper: Some(self.io_wrapper.clone()), ..Default::default() };
-        app.open_with(table, Some(params)).await
+        open_table(&self.cfg, &self.session, table, Some(params)).await
     }
 
-    /// Drops the cached dataset of a table (drop_table, in this container).
+    /// Drops what is cached about a table (drop_table or a new registration, in this container).
     pub(crate) fn forget(&self, table: &str) {
         self.datasets.lock().unwrap().remove(table);
+        self.bucketed.lock().unwrap().remove(table);
+    }
+
+    /// The buckets of `table` if it is a registered bucketed table. A name seen as one is checked
+    /// again after `query.freshness_seconds`; any other name is only looked up when no table of
+    /// that name exists, so ordinary tables never pay for it.
+    async fn buckets_of(&self, app: &App, table: &str, known_only: bool) -> Result<Option<BucketSpec>> {
+        let max_age = Duration::from_secs(self.cfg.query.freshness_seconds);
+        let known = self.bucketed.lock().unwrap().get(table).cloned();
+        match known {
+            Some((spec, checked)) if checked.elapsed() < max_age => return Ok(Some(spec)),
+            None if known_only => return Ok(None),
+            _ => {}
+        }
+        let spec = buckets::read_marker(app, table).await?;
+        let mut bucketed = self.bucketed.lock().unwrap();
+        match &spec {
+            Some(spec) => bucketed.insert(table.to_string(), (spec.clone(), Instant::now())),
+            None => bucketed.remove(table),
+        };
+        Ok(spec)
     }
 }
 
@@ -211,7 +245,7 @@ pub async fn query(app: &App, req: Query, explain: bool) -> Result<QueryResult> 
 }
 
 async fn run(app: &App, req: &Query, explain: bool, max_rows: usize, started: Instant) -> Result<QueryResult> {
-    let (df, columns, dataset_versions) = prepare(app, &req.sql, &req.min_versions).await?;
+    let (df, columns, versions) = prepare(app, &req.sql, &req.min_versions).await?;
     let plan_ms = ms(started);
 
     let (rows, row_count, truncated, plan) = if explain {
@@ -220,6 +254,8 @@ async fn run(app: &App, req: &Query, explain: bool, max_rows: usize, started: In
         let (rows, n, truncated) = collect_json(df, max_rows, app.cfg.query.max_response_bytes).await?;
         (rows, n, truncated, None)
     };
+    // Read after running: a bucketed table opens its buckets when the scan is planned.
+    let dataset_versions = versions.lock().unwrap().clone();
     let stats = QueryStats { plan_ms, exec_ms: ms(started) - plan_ms, dataset_versions, ..Default::default() };
     Ok(QueryResult { columns, rows, row_count, truncated, stats, plan })
 }
@@ -230,16 +266,55 @@ pub(crate) async fn prepare(
     app: &App,
     sql: &str,
     min_versions: &BTreeMap<String, u64>,
-) -> Result<(DataFrame, Vec<Column>, BTreeMap<String, u64>)> {
+) -> Result<(DataFrame, Vec<Column>, Versions)> {
     let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), app.query.runtime.clone());
-    let mut dataset_versions = BTreeMap::new();
+    let versions = Versions::default();
     for name in referenced_tables(&ctx, sql)? {
-        let ds = app.query.dataset(app, &name, min_versions.get(&name).copied()).await?;
-        dataset_versions.insert(name.clone(), ds.version().version);
-        register(&ctx, &name, ds)?;
+        register_named(app, &ctx, &name, min_versions, &versions).await?;
     }
     let (df, columns) = plan(&ctx, sql).await?;
-    Ok((df, columns, dataset_versions))
+    Ok((df, columns, versions))
+}
+
+/// What a table name of a query is: a table, or a bucketed table over its bucket tables.
+pub(crate) enum Resolved {
+    Table(Arc<Dataset>),
+    Bucketed(BucketSpec),
+}
+
+pub(crate) async fn resolve(app: &App, name: &str, min_version: Option<u64>) -> Result<Resolved> {
+    if let Some(spec) = app.query.buckets_of(app, name, true).await? {
+        return Ok(Resolved::Bucketed(spec));
+    }
+    match app.query.dataset(name, min_version).await {
+        Ok(ds) => Ok(Resolved::Table(ds)),
+        Err(Error::Api(e)) if e.code == code::TABLE_NOT_FOUND => match app.query.buckets_of(app, name, false).await? {
+            Some(spec) => Ok(Resolved::Bucketed(spec)),
+            None => Err(Error::Api(e)),
+        },
+        Err(e) => Err(e),
+    }
+}
+
+/// Registers `name` in the context and notes the version it is read at in `versions`.
+pub(crate) async fn register_named(
+    app: &App,
+    ctx: &SessionContext,
+    name: &str,
+    min_versions: &BTreeMap<String, u64>,
+    versions: &Versions,
+) -> Result<()> {
+    match resolve(app, name, min_versions.get(name).copied()).await? {
+        Resolved::Table(ds) => {
+            versions.lock().unwrap().insert(name.to_string(), ds.version().version);
+            register(ctx, name, ds)
+        }
+        Resolved::Bucketed(spec) => {
+            let table = BucketedTable::open(app.query.clone(), name, spec, min_versions, versions.clone()).await?;
+            ctx.register_table(name, Arc::new(table)).map_err(df_error)?;
+            Ok(())
+        }
+    }
 }
 
 /// The distinct tables the SQL references (CTE names excluded). Only tables of the service's
@@ -338,6 +413,11 @@ async fn explain_analyze(df: DataFrame) -> Result<String> {
 /// reported as such; anything else is internal.
 pub(crate) fn df_error(e: DataFusionError) -> Error {
     match e.find_root() {
+        // One of the service's own, raised while planning a scan (ops/buckets.rs).
+        DataFusionError::External(inner) if inner.is::<Error>() => match inner.downcast_ref::<Error>() {
+            Some(Error::Api(api)) => Error::Api(api.clone()),
+            _ => Error::Internal(anyhow::anyhow!("{e}")),
+        },
         DataFusionError::SQL(..)
         | DataFusionError::Plan(..)
         | DataFusionError::SchemaError(..)

@@ -19,6 +19,15 @@ type createTableRequest struct {
 	StorageVersion   string            `json:"storage_version,omitempty"`
 	FieldCompression map[string]string `json:"field_compression,omitempty"`
 	IfNotExists      bool              `json:"if_not_exists"` // create_table only
+	// BucketOf: this table is one bucket of a bucketed table (TableDef.Buckets). The service
+	// registers that table, so queries and the Trino API see it as one table.
+	BucketOf *bucketOf `json:"bucket_of,omitempty"`
+}
+
+type bucketOf struct {
+	Table     string `json:"table"`
+	Buckets   int    `json:"buckets"`
+	BucketKey string `json:"bucket_key"`
 }
 
 type tableRequest struct {
@@ -94,6 +103,9 @@ const (
 
 // BatchStatus is the service's record of one write batch (or compaction).
 type BatchStatus struct {
+	// Table is the table the batch was sent to (a bucket table, with TableDef.Buckets). Set by
+	// the client, not by the service.
+	Table       string    `json:"-"`
 	BatchID     string    `json:"batch_id"`
 	Op          string    `json:"op,omitempty"`
 	Status      string    `json:"status"`
@@ -236,6 +248,13 @@ type TableInfo struct {
 			ExpiresAt int64  `json:"expires_at"` // unix ms
 			Held      bool   `json:"held"`
 		} `json:"lock"`
+		// Writers are the partition writes running now. They hold only their partitions, not
+		// Lock (which whole-table operations hold): BatchID names each one.
+		Writers []struct {
+			BatchID   string `json:"batch_id"`
+			Op        string `json:"op"`
+			ExpiresAt int64  `json:"expires_at"` // unix ms
+		} `json:"writers"`
 		Pending int           `json:"pending"`
 		Failed  int           `json:"failed"`
 		Recent  []BatchStatus `json:"recent"`

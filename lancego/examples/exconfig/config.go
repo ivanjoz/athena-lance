@@ -1,4 +1,5 @@
-package main
+// Package exconfig is how the examples get their lancego.Config.
+package exconfig
 
 import (
 	"fmt"
@@ -10,7 +11,7 @@ import (
 	"github.com/ivanjoz/athena-lance/lancego"
 )
 
-// This example plays the backend: it reads its configuration from the repo's config.toml
+// The examples play the backend: they read their configuration from the repo's config.toml
 // ($LANCE_CONFIG, or the first one found walking up from the working directory) and hands
 // it to lancego. A real backend fills lancego.Config from wherever it keeps its settings.
 type repoConfig struct {
@@ -33,9 +34,9 @@ type repoConfig struct {
 	} `toml:"ingest"`
 }
 
-// loadConfig builds the lancego configuration. LANCEGO_CLI=<path to lance-cli> runs the
+// Load builds the lancego configuration. LANCEGO_CLI=<path to lance-cli> runs the
 // service locally instead of Lambda; LANCEGO_CLI_LOGS=1 shows its logs.
-func loadConfig() (lancego.Config, error) {
+func Load() (lancego.Config, error) {
 	path, err := findConfig()
 	if err != nil {
 		return lancego.Config{}, err

@@ -1,3 +1,4 @@
+pub mod buckets;
 pub mod compact;
 pub mod control;
 pub mod info;

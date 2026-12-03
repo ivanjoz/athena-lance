@@ -12,6 +12,7 @@ use aws_sdk_dynamodb::types::{AttributeValue, DeleteRequest, PutRequest, WriteRe
 use serde::Serialize;
 
 use crate::error::{ApiError, Result};
+use crate::plock::{Lease, LeaseStore};
 use crate::protocol::PartitionWrite;
 
 pub const PENDING: &str = "pending";
@@ -268,6 +269,120 @@ impl Ledger {
                     batch_id: get_s(i, "batch_id"),
                 });
             }
+            start = page.last_evaluated_key;
+            if start.is_none() {
+                return Ok(out);
+            }
+        }
+    }
+}
+
+/// Writer leases and partition claims live at most this long after their last write, so what a
+/// dead writer leaves behind is removed by DynamoDB's TTL (they are ignored well before that).
+const LEASE_TTL_SECS: i64 = 86400;
+
+fn lease_item(table: &str, sk: &str, lease: &Lease) -> HashMap<String, AttributeValue> {
+    HashMap::from([
+        ("pk".to_string(), s(table)),
+        ("sk".to_string(), s(sk)),
+        ("holder".to_string(), s(&lease.holder)),
+        ("op".to_string(), s(&lease.op)),
+        ("batch_id".to_string(), s(&lease.batch_id)),
+        ("expires_at".to_string(), n(lease.expires_at)),
+        ("ttl".to_string(), n(chrono::Utc::now().timestamp() + LEASE_TTL_SECS)),
+    ])
+}
+
+fn lease_from_item(i: &HashMap<String, AttributeValue>) -> Lease {
+    Lease { holder: get_s(i, "holder"), op: get_s(i, "op"), batch_id: get_s(i, "batch_id"), expires_at: get_n(i, "expires_at") }
+}
+
+/// The partition locks (plock.rs) on the ledger table: sk = "w#<token>" and "l#<partition>".
+#[async_trait::async_trait]
+impl LeaseStore for Ledger {
+    async fn create(&self, table: &str, sk: &str, lease: &Lease) -> Result<bool> {
+        let put = self
+            .client
+            .put_item()
+            .table_name(&self.table)
+            .set_item(Some(lease_item(table, sk, lease)))
+            .condition_expression("attribute_not_exists(sk)")
+            .send()
+            .await;
+        match put {
+            Ok(_) => Ok(true),
+            Err(e) if e.as_service_error().is_some_and(|se| se.is_conditional_check_failed_exception()) => Ok(false),
+            Err(e) => Err(anyhow::Error::from(e).context("ledger lease create").into()),
+        }
+    }
+
+    async fn get(&self, table: &str, sk: &str) -> Result<Option<Lease>> {
+        let out = self
+            .client
+            .get_item()
+            .table_name(&self.table)
+            .key("pk", s(table))
+            .key("sk", s(sk))
+            .consistent_read(true)
+            .send()
+            .await
+            .context("ledger lease get")?;
+        Ok(out.item.map(|i| lease_from_item(&i)))
+    }
+
+    async fn replace(&self, table: &str, sk: &str, expected: &str, lease: &Lease) -> Result<bool> {
+        let put = self
+            .client
+            .put_item()
+            .table_name(&self.table)
+            .set_item(Some(lease_item(table, sk, lease)))
+            .condition_expression("holder = :h")
+            .expression_attribute_values(":h", s(expected))
+            .send()
+            .await;
+        match put {
+            Ok(_) => Ok(true),
+            Err(e) if e.as_service_error().is_some_and(|se| se.is_conditional_check_failed_exception()) => Ok(false),
+            Err(e) => Err(anyhow::Error::from(e).context("ledger lease replace").into()),
+        }
+    }
+
+    async fn delete(&self, table: &str, sk: &str, holder: &str) -> Result<()> {
+        let del = self
+            .client
+            .delete_item()
+            .table_name(&self.table)
+            .key("pk", s(table))
+            .key("sk", s(sk))
+            .condition_expression("holder = :h")
+            .expression_attribute_values(":h", s(holder))
+            .send()
+            .await;
+        match del {
+            Ok(_) => Ok(()),
+            // Not there, or someone else's by now: nothing of ours to delete.
+            Err(e) if e.as_service_error().is_some_and(|se| se.is_conditional_check_failed_exception()) => Ok(()),
+            Err(e) => Err(anyhow::Error::from(e).context("ledger lease delete").into()),
+        }
+    }
+
+    async fn list(&self, table: &str, prefix: &str) -> Result<Vec<Lease>> {
+        let mut out = Vec::new();
+        let mut start = None;
+        loop {
+            let page = self
+                .client
+                .query()
+                .table_name(&self.table)
+                .key_condition_expression("pk = :pk AND begins_with(sk, :p)")
+                .expression_attribute_values(":pk", s(table))
+                .expression_attribute_values(":p", s(prefix))
+                .consistent_read(true)
+                .set_exclusive_start_key(start)
+                .send()
+                .await
+                .context("ledger lease list")?;
+            out.extend(page.items().iter().map(lease_from_item));
             start = page.last_evaluated_key;
             if start.is_none() {
                 return Ok(out);

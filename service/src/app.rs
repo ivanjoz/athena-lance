@@ -17,16 +17,20 @@ use crate::config::Config;
 use crate::error::{Error, Result, code};
 use crate::ledger::Ledger;
 use crate::lock::{LockSettings, TableLock};
+use crate::plock::{self, LeaseSettings, LeaseStore, PartitionLease};
 use crate::ops::query::QueryEngine;
 use crate::spec::{SPEC_CONFIG_KEY, TableSpec, validate_table_name};
 
 pub struct App {
     pub cfg: Config,
     pub ledger: Ledger,
+    /// Writer leases and partition claims (plock.rs): the ledger table.
+    pub leases: Arc<dyn LeaseStore>,
     /// Object store rooted at the data bucket (paths are bucket-relative).
     pub store: Arc<dyn ObjectStore>,
     pub session: Arc<Session>,
-    pub query: QueryEngine,
+    /// Shared with the tables a query registers, which open their bucket tables while planning.
+    pub query: Arc<QueryEngine>,
 }
 
 impl App {
@@ -35,8 +39,10 @@ impl App {
         let (store, _) = lance_io::object_store::ObjectStore::from_uri(&format!("s3://{}", cfg.storage.bucket))
             .await
             .context("opening the data bucket")?;
-        let query = QueryEngine::new(&cfg.query)?;
-        Ok(App { cfg, ledger, store: store.inner.clone(), session: Arc::new(Session::default()), query })
+        let session = Arc::new(Session::default());
+        let query = Arc::new(QueryEngine::new(&cfg, session.clone())?);
+        let leases: Arc<dyn LeaseStore> = Arc::new(ledger.clone());
+        Ok(App { cfg, ledger, leases, store: store.inner.clone(), session, query })
     }
 
     pub async fn open(&self, table: &str) -> Result<Dataset> {
@@ -45,25 +51,15 @@ impl App {
 
     /// Opens a table with custom store params (the query engine adds its I/O counter).
     pub async fn open_with(&self, table: &str, store_params: Option<ObjectStoreParams>) -> Result<Dataset> {
-        validate_table_name(table)?;
-        let uri = self.cfg.table_uri(table);
-        let mut builder = DatasetBuilder::from_uri(&uri).with_session(self.session.clone());
-        if let Some(params) = store_params {
-            builder = builder.with_store_params(params);
-        }
-        match builder.load().await {
-            Ok(ds) => Ok(ds),
-            Err(lance::Error::DatasetNotFound { .. }) => {
-                Err(Error::api(code::TABLE_NOT_FOUND, format!("table {table:?} does not exist")))
-            }
-            Err(e) => Err(e.into()),
-        }
+        open_table(&self.cfg, &self.session, table, store_params).await
     }
 
     pub fn lock_path(&self, table: &str) -> Path {
         Path::from(format!("{}/{table}.json", self.cfg.service.locks_prefix))
     }
 
+    /// The table lock: for whole-table operations (compact, update_schema, drop_table, ingest).
+    /// It also waits for the partition writes that were running to finish.
     pub async fn lock(&self, table: &str, owner: &str, op: &str) -> Result<TableLock> {
         self.lock_waiting(table, owner, op, self.cfg.service.lock_wait_seconds).await
     }
@@ -75,11 +71,37 @@ impl App {
     }
 
     async fn lock_waiting(&self, table: &str, owner: &str, op: &str, wait_seconds: u64) -> Result<TableLock> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_seconds);
         let settings = LockSettings {
             lease: Duration::from_secs(self.cfg.service.lock_lease_seconds),
             wait: Duration::from_secs(wait_seconds),
         };
-        TableLock::acquire(self.store.clone(), self.lock_path(table), owner, op, &settings).await
+        let lock = TableLock::acquire(self.store.clone(), self.lock_path(table), owner, op, &settings).await?;
+        // New partition writes see the lock and stay out; the ones already running finish first.
+        if let Err(e) = plock::wait_for_writers(&self.leases, table, deadline).await {
+            lock.release().await;
+            return Err(e);
+        }
+        Ok(lock)
+    }
+
+    /// The locks of one partition write: its partitions only, so writes of other partitions of
+    /// the table run at the same time (plock.rs).
+    pub async fn partition_lease(&self, table: &str, batch_id: &str, op: &str, partitions: &[String]) -> Result<PartitionLease> {
+        let settings = LeaseSettings {
+            lease: Duration::from_secs(self.cfg.service.lock_lease_seconds),
+            wait: Duration::from_secs(self.cfg.service.lock_wait_seconds),
+        };
+        PartitionLease::acquire(self.leases.clone(), &self.store, &self.lock_path(table), table, batch_id, op, partitions, &settings)
+            .await
+    }
+
+    /// One index refresh per table at a time among partition writes: two refreshes of the same
+    /// index conflict in Lance. Table names have no dots, so this is never a table's own lock.
+    pub async fn index_lock(&self, table: &str, owner: &str, wait: Duration) -> Result<TableLock> {
+        let settings = LockSettings { lease: Duration::from_secs(self.cfg.service.lock_lease_seconds), wait };
+        let path = Path::from(format!("{}/{table}.index.json", self.cfg.service.locks_prefix));
+        TableLock::acquire(self.store.clone(), path, owner, "refresh_indexes", &settings).await
     }
 
     /// Reads a staged file, only from this bucket's staging prefix.
@@ -96,6 +118,25 @@ impl App {
             }
             Err(e) => Err(e.into()),
         }
+    }
+}
+
+/// Opens a table at its latest version, sharing the session's caches.
+pub async fn open_table(
+    cfg: &Config,
+    session: &Arc<Session>,
+    table: &str,
+    store_params: Option<ObjectStoreParams>,
+) -> Result<Dataset> {
+    validate_table_name(table)?;
+    let mut builder = DatasetBuilder::from_uri(cfg.table_uri(table)).with_session(session.clone());
+    if let Some(params) = store_params {
+        builder = builder.with_store_params(params);
+    }
+    match builder.load().await {
+        Ok(ds) => Ok(ds),
+        Err(lance::Error::DatasetNotFound { .. }) => Err(Error::api(code::TABLE_NOT_FOUND, format!("table {table:?} does not exist"))),
+        Err(e) => Err(e.into()),
     }
 }
 

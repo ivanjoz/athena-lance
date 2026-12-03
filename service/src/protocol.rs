@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::ops::buckets::BucketOf;
 use crate::spec::IndexSpec;
 
 #[derive(Debug, Deserialize)]
@@ -123,6 +124,10 @@ pub struct CreateTable {
     /// create_table only (update_schema and create_or_update ignore it).
     #[serde(default)]
     pub if_not_exists: bool,
+    /// This table is one bucket of a bucketed table (lancego TableDef.Buckets): registers that
+    /// table so readers can query it by its own name (ops/buckets.rs).
+    #[serde(default)]
+    pub bucket_of: Option<BucketOf>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

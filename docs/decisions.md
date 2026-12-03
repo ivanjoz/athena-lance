@@ -402,3 +402,103 @@ Analysis and measurements: `docs/escrituras-concurrentes-y-costo-de-indices.md`.
 - **Cost accepted:** deleted fragments leave stale zones in a zone map (filtered out against the live
   fragments at query time) until the index is retrained.
 
+
+## ADR-017: Writes lock their partitions, not the table; indexes no longer fail a write — 2026-12-02
+
+**Not deployed yet.** Tests: `cargo test -p lance-service` (37 pass). Verified with `lance-cli` against
+S3 Express + DynamoDB through `lancego/examples/concurrent`.
+
+- **Problem:** the table lock (ADR-008) serialized every write of a table, even of partitions that
+  share nothing: three writers of three partitions queued, and the ones at the back got `TABLE_BUSY`
+  or lost the lease. And `ensure_indexes` ran inside the write, so a failed index refresh marked a
+  batch `failed` after its rows were committed.
+- **What Lance already does:** two `Update` commits that touch different files don't conflict; the
+  second is rebased (`conflict_resolver.rs`, `check_update_txn`). With one file per partition
+  (ADR-012), writers of different partitions that read the same version all commit
+  (`different_partitions_commit_from_the_same_version`).
+- **Why a lock per partition is still needed:** Lance refuses two replaces of the same existing
+  partition, but two writers creating the same NEW partition share no file, both commit and the
+  partition is duplicated (`the_same_partition_needs_the_lock`).
+- **Partition locks** (`service/src/plock.rs`), in the ledger table with conditional writes:
+  `sk = "w#<token>"` is a writer's lease (renewed every lease/3) and `sk = "l#<partition>"` a claim
+  naming its writer. A claim is held while its writer's lease is alive, so renewing is one item
+  however many partitions a write has, and a dead writer's partitions can be taken over when its
+  lease expires. A write takes all its partitions or none (it keeps nothing while it waits, so two
+  writers can't deadlock) and answers `TABLE_BUSY` after `lock_wait_seconds`. The lock key comes from
+  the typed partition values, not from the key text the client sends. Only `PutItem`, `GetItem`,
+  `DeleteItem` and `Query` are used: the Lambda role has no `TransactWriteItems`.
+- **Whole-table operations** (`compact`, `update_schema`, `create_table`, `drop_table`, and `ingest`
+  on tables without partitions) keep the table lock in S3 Express. They and the partition writers
+  exclude each other with two flags, each side raising its own before reading the other's: a writer
+  puts its `w#` item and then reads the table lock (held → it withdraws and waits); a table operation
+  takes the table lock and then waits until no live `w#` item is left.
+- **Indexes after the commit, best effort:** the write commits its rows, writes the registry and
+  marks the batch committed; then it refreshes the indexes. A failure there is logged and the write
+  still succeeds: files no index covers are read whole until the next write or `compact` covers them.
+  Two refreshes of one index conflict in Lance (`check_create_index_txn`), so partition writers take
+  turns with a lock of their own (`locks/<table>.index.json`); whoever holds it indexes every file
+  committed so far, and a writer whose files are already covered does not wait for its turn.
+  `ensure_indexes` commits nothing when there is nothing to cover.
+- **Also:** a retry looks back 300 versions (was 50) for its own commit, since other writers keep
+  committing meanwhile. `table_info` lists the running partition writers (`operations.writers`). Each
+  write logs where its time went (`write stages`: `lock_ms`, `commit_ms`, `index_ms`).
+- **What is still shared:** the table's manifest and indexes. Every commit rewrites the manifest and
+  commits take turns (optimistic: the loser reloads and tries again). Measured from a workstation
+  (175 ms per S3 request, debug build), 6 writers of 6 different cartillas of one table: all
+  committed, in 33–39 s in total against 72 s one after another (12 s each alone); the last writer's
+  commit waited 29 s behind the others'. Inside AWS a commit attempt is some 10 times shorter; not
+  measured yet. ADR-018 removes this for tables that can be split.
+
+## ADR-018: Buckets — a table split into N independent tables, in the Go client — 2026-12-02
+
+**lancego only; needs no service deploy.** Tests: `go test ./lancego` and `examples/concurrent -buckets`.
+
+- **Problem:** some tables have thousands of partitions that are never queried together (smartberry
+  evaluaciones: ~10,000 cartillas, each read on its own). One Lance table makes them share a
+  manifest, the indexes and their commits (ADR-017). One table per cartilla would be 10,000 tables.
+- **`TableDef.Buckets` / `BucketKey`:** the partitions are spread over N tables named
+  `<Name>_00 … <Name>_99` (the digits of N-1), by the value of one partition key: an integer modulo N,
+  or the FNV-1a hash of a string modulo N. The bucket key is a partition key, so a partition is
+  always whole in one bucket. `Buckets` and `BucketKey` can't change once there is data.
+- **In the client, not the service:** each bucket is an ordinary table for the service, so locks,
+  ledger, schema changes, compaction and queries need nothing new. The bucketed `Table` routes:
+  `Save`, `DeletePartitions` and `Partitions` go to the buckets concerned (in parallel,
+  `Config.BucketParallelism`); `Create`, `UpdateSchema`, `CreateOrUpdate` and `Compact` to all;
+  `Bucket(value)` / `Buckets()` give the table to query or inspect. Batch IDs end in `-b<bucket>`.
+- **Cost accepted:** *(queries and the Trino catalog: superseded by ADR-019, readers see one table)*
+  a `Save` or `DeletePartitions` over several buckets is one commit per
+  bucket, not one atomic commit; `Create` and schema changes are N requests.
+- **Measured** (same setup as ADR-017): 6 writers over 6 buckets took 12.5 s each, the same as one
+  writer alone.
+
+## ADR-019: Readers see a bucketed table as one table — 2026-12-02
+
+**Not deployed yet.** Tests: `cargo test -p lance-service` (42 pass). Verified with `lance-cli` against
+S3 Express: `examples/concurrent -buckets 6` and Trino requests.
+
+- **Problem:** with ADR-018 a query had to name the bucket table (`evaluaciones_34`), and the Trino
+  API (Tableau, DBeaver) listed `evaluaciones_00 … _99` as 100 tables.
+- **Registration:** a create_table / update_schema of a bucket carries
+  `bucket_of: {table, buckets, bucket_key}` (lancego sends it). The service checks it (the name is
+  one of the N bucket names, the key is a partition key) and writes `tables/<table>.buckets.json`.
+  Once written it can't change: a different `buckets` or key is `TABLE_EXISTS_SPEC_MISMATCH`.
+  `drop_table` of the logical name removes only the registration; the bucket tables are dropped
+  one by one.
+- **Reading** (`ops/buckets.rs`, `BucketedTable`): a name that is not a table but is registered
+  resolves to a DataFusion table over its buckets. The filters DataFusion pushes down decide which
+  buckets are opened: `key = v`, `key IN (...)`, `OR` of those, and an `AND` with anything else read
+  only the buckets of those values (computed like lancego's `bucketIndex`: integer modulo N, FNV-1a
+  of a string modulo N). Any other query reads every bucket as a union. A bucket not created yet
+  reads as empty. Every bucket applies the filters itself (Lance scalar indexes as usual).
+- **Where it applies:** the `query` / `explain` ops (and the read-only HTTP API, the same handler)
+  and the Trino API. In Trino, `information_schema` / `system.jdbc` list the logical table (columns
+  from bucket 0) and not its buckets, which can't be named either (`TABLE_NOT_FOUND`). The `query`
+  op still accepts a bucket name, for checks of one bucket.
+- **Versions:** `dataset_versions` in the query stats lists the bucket tables read, and
+  `min_versions` is keyed by bucket table, which is what `SaveResult.Versions()` returns. A table
+  name seen as bucketed is re-checked after `query.freshness_seconds`; ordinary tables never look for
+  a registration (only a name that is not a table does).
+- **Measured** (workstation, 6 buckets): `WHERE cartilla_id = X` read exactly one bucket for each of
+  6 cartillas; `SELECT count(*)` over the logical table read the 6 and returned 6,000 rows; Trino
+  answered `information_schema.tables` with the single name, `IN (1002, 1004)` with both cartillas,
+  and refused `zz_prueba_concurrencia_3`.
