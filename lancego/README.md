@@ -175,6 +175,9 @@ found, _, _ := evaluaciones.Query(ctx, "SELECT * FROM evaluaciones WHERE cartill
 - **`Create`, `UpdateSchema`, `CreateOrUpdate`, `Compact`, `Partitions`, `DeletePartitions`** work on
   every bucket (or the ones concerned). `Info`, `Describe` and `Stage` are per table: call them on
   `Buckets()[i]` or `Bucket(value)`.
+- **`lancego.BucketName(name, buckets, value)`** is the bucket table's name without the row type,
+  e.g. to call `Client.DeletePartitions` (which works on one physical table) from code that only
+  has partition values.
 - **Batch IDs** of a bucket end in `-b<bucket>`, so `Batch` and `Wait` on the bucketed table find it.
 
 `examples/concurrent` saves from several writers at once, with or without `-buckets`, and checks

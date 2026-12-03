@@ -61,7 +61,7 @@ func (t *Table[T]) initBuckets() error {
 	t.buckets = make([]*Table[T], n)
 	for i := range n {
 		b := *t
-		b.def.Name = fmt.Sprintf("%s_%0*d", t.def.Name, width, i)
+		b.def.Name = bucketTableName(t.def.Name, n, i)
 		b.def.Buckets, b.def.BucketKey = 0, ""
 		b.buckets = nil
 		b.batchSuffix = fmt.Sprintf("-b%0*d", width, i)
@@ -72,6 +72,39 @@ func (t *Table[T]) initBuckets() error {
 		t.buckets[i] = &b
 	}
 	return nil
+}
+
+// bucketTableName is the name of bucket i of n: <name>_<i>, zero-padded to the digits of n-1.
+func bucketTableName(name string, n, i int) string {
+	return fmt.Sprintf("%s_%0*d", name, len(strconv.Itoa(n-1)), i)
+}
+
+// BucketName is the name of the bucket table that holds the partitions whose bucket key is
+// value, in a table defined with TableDef{Name: table, Buckets: buckets}. value must have the
+// type of the key: an integer of any size for an integer key, a string for a string key (the
+// text "17" of an integer key is hashed as a string, which is another bucket).
+//
+// It is what Table.Bucket answers, for code that has the table's name but not its row type:
+// e.g. Client.DeletePartitions, which works on one physical table.
+func BucketName(table string, buckets int, value any) (string, error) {
+	if buckets < 2 || buckets > MaxBuckets {
+		return "", fmt.Errorf("lancego: table %s: Buckets must be between 2 and %d", table, MaxBuckets)
+	}
+	v := reflect.ValueOf(value)
+	var typed any
+	switch {
+	case !v.IsValid():
+	case v.Kind() == reflect.String:
+		typed = v.String()
+	case v.CanInt():
+		typed = v.Int()
+	case v.CanUint():
+		typed = v.Uint()
+	}
+	if typed == nil {
+		return "", fmt.Errorf("lancego: table %s: %v (%T) is not an integer or a string", table, value, value)
+	}
+	return bucketTableName(table, buckets, bucketIndex(typed, buckets)), nil
 }
 
 // bucketIndex is the bucket of a partition value as partitionOf returns it: an integer modulo

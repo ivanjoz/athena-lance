@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -164,6 +165,24 @@ func TestBucketNamesAndRouting(t *testing.T) {
 	}
 	if _, err := tbl.Bucket("1234"); err == nil {
 		t.Error("a string is not a value of an integer bucket key")
+	}
+	// BucketName, without the row type, agrees with Bucket.
+	for _, value := range []any{int32(1234), 7, uint16(300), int64(-1), int32(17008)} {
+		b, _ := tbl.Bucket(value)
+		if name, err := BucketName("evaluaciones", 100, value); err != nil || name != b.Name() {
+			t.Errorf("BucketName(%v) = %q, %v; want %s", value, name, err, b.Name())
+		}
+	}
+	if name, _ := BucketName("t", 8, "PE-0042"); name != "t_"+strconv.Itoa(bucketIndex("PE-0042", 8)) {
+		t.Errorf("BucketName of a string = %q", name)
+	}
+	for _, bad := range []struct {
+		n int
+		v any
+	}{{100, 1.5}, {100, nil}, {1, 3}, {MaxBuckets + 1, 3}} {
+		if _, err := BucketName("t", bad.n, bad.v); err == nil {
+			t.Errorf("BucketName(%d, %v) should fail", bad.n, bad.v)
+		}
 	}
 
 	// A table without buckets is its own bucket.
