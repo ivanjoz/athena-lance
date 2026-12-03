@@ -278,6 +278,12 @@ impl BucketedTable {
     }
 }
 
+/// The rows of a bucket as its manifest records them, without reading any file; None if a
+/// fragment doesn't record its count.
+fn known_rows(ds: &lance::Dataset) -> Option<usize> {
+    ds.fragments().iter().map(|f| f.num_rows()).sum()
+}
+
 fn lance_provider(ds: Arc<lance::Dataset>) -> LanceTableProvider {
     // Unordered, like every table of the service (ops/query.rs `register`).
     LanceTableProvider::new_with_ordering(ds, false, false, false)
@@ -319,6 +325,11 @@ impl TableProvider for BucketedTable {
         let mut opened: Vec<_> = futures::stream::iter(opens).buffer_unordered(PARALLEL_OPENS).collect().await;
         opened.sort_by(|a, b| a.0.cmp(&b.0));
 
+        // Planning a bucket's scan costs per column (~100 ms for a 435-column table), so a query
+        // planned over 100 buckets took 10 s even when most were empty. An empty bucket is not
+        // planned; and with a LIMIT and nothing to filter (a SQL client opening a table:
+        // `SELECT * ... LIMIT 501`), once the buckets planned hold enough rows the rest are not.
+        let mut left = limit.filter(|_| filters.is_empty());
         let mut plans = Vec::with_capacity(opened.len());
         for (name, ds) in opened {
             let ds = match ds {
@@ -328,7 +339,17 @@ impl TableProvider for BucketedTable {
                 Err(e) => return Err(DataFusionError::External(Box::new(e))),
             };
             self.versions.lock().unwrap().insert(name, ds.version().version);
+            let rows = known_rows(&ds);
+            if rows == Some(0) {
+                continue;
+            }
             plans.push(lance_provider(ds).scan(state, projection, filters, limit).await?);
+            if let (Some(n), Some(rows)) = (left.as_mut(), rows) {
+                if rows >= *n {
+                    break;
+                }
+                *n -= rows;
+            }
         }
         if plans.is_empty() {
             let schema = match projection {
@@ -461,6 +482,45 @@ mod tests {
         assert_eq!(rows(&ctx, sql).await, [(3, 9)]);
         let limited = ctx.sql("SELECT * FROM evaluaciones LIMIT 4").await.unwrap().collect().await.unwrap();
         assert_eq!(limited.iter().map(|b| b.num_rows()).sum::<usize>(), 4);
+        let _ = std::fs::remove_dir_all(&source.dir);
+    }
+
+    /// The scans a query plans: the leaves of its physical plan.
+    async fn scans(ctx: &SessionContext, sql: &str) -> usize {
+        fn leaves(plan: &Arc<dyn ExecutionPlan>) -> usize {
+            match plan.children() {
+                c if c.is_empty() => 1,
+                c => c.into_iter().map(leaves).sum(),
+            }
+        }
+        leaves(&ctx.sql(sql).await.unwrap().create_physical_plan().await.unwrap())
+    }
+
+    // Empty buckets are not planned, and a LIMIT without filters stops at the buckets that hold
+    // enough rows. Rows per bucket here: _1 21, _3 16 (cartillas 3 and 13), _5 5, _7 7; the
+    // others are empty and _6 doesn't exist.
+    #[tokio::test]
+    async fn only_buckets_with_rows_are_planned() {
+        let (source, ctx, _) = evaluaciones(&[3, 13, 5, 7, 21]).await;
+        let count = |sql: &'static str| {
+            let ctx = &ctx;
+            async move { ctx.sql(sql).await.unwrap().collect().await.unwrap().iter().map(|b| b.num_rows()).sum::<usize>() }
+        };
+
+        assert_eq!(scans(&ctx, "SELECT * FROM evaluaciones").await, 4);
+        assert_eq!(count("SELECT * FROM evaluaciones").await, 49);
+        // _1 has the 4 rows.
+        assert_eq!(scans(&ctx, "SELECT * FROM evaluaciones LIMIT 4").await, 1);
+        assert_eq!(count("SELECT * FROM evaluaciones LIMIT 4").await, 4);
+        // 21 in _1, the other 9 in _3.
+        assert_eq!(scans(&ctx, "SELECT * FROM evaluaciones LIMIT 30").await, 2);
+        assert_eq!(count("SELECT * FROM evaluaciones LIMIT 30").await, 30);
+        // More than there is: every bucket with rows.
+        assert_eq!(count("SELECT * FROM evaluaciones LIMIT 1000").await, 49);
+        // A filter can leave any bucket short: every bucket with rows is planned.
+        assert_eq!(scans(&ctx, "SELECT * FROM evaluaciones WHERE valor > 6 LIMIT 4").await, 4);
+        assert_eq!(count("SELECT * FROM evaluaciones WHERE valor > 6 LIMIT 30").await, 30);
+        assert_eq!(count("SELECT * FROM evaluaciones WHERE valor = 7 LIMIT 30").await, 7);
         let _ = std::fs::remove_dir_all(&source.dir);
     }
 

@@ -72,6 +72,22 @@ código apuntando `control_function` e `ingest_function` al mismo nombre en `con
 
 ## Pendiente
 
+### Lectura de tablas con buckets: planear los scans en paralelo (2026-12-03)
+- Contexto: DataGrip daba `SocketTimeoutException` al abrir `evaluaciones_columnas` (435 columnas,
+  100 buckets). Su `SELECT t.* ... LIMIT 501` tardaba 10,3 s en la Lambda y el driver JDBC de Trino
+  corta a los 10 s. `BucketedTable::scan` (`service/src/ops/buckets.rs`) arma el scan de cada bucket
+  **en serie**, y con `SELECT *` sobre 435 columnas cada uno cuesta ~100 ms.
+- Ya resuelto: los buckets vacíos no se planean, y un `LIMIT` sin filtros se detiene en los buckets
+  que ya tienen filas suficientes (`only_buckets_with_rows_are_planned`).
+- [ ] **Planear los scans en paralelo.** Una consulta con filtro sobre otra columna que no sea la llave
+  del bucket (p. ej. `SELECT * FROM evaluaciones_columnas WHERE semana = 48`) sigue planeando un scan
+  por bucket con datos; con los 100 buckets llenos (después de la carga histórica) volvería a ~10 s.
+  - Primero medir si los ~100 ms son CPU (proyección de 435 columnas) o I/O (metadatos de índices por
+    bucket): con I/O basta `buffer_unordered` sobre los `scan()`; con CPU hace falta repartirlos en
+    hilos (`tokio::spawn` con el `SessionState` clonado), porque un `join_all` en la misma tarea no
+    los paraleliza.
+  - Medir con `SELECT * FROM evaluaciones_columnas WHERE semana = <n> LIMIT 501` por la API Trino.
+
 ### Escrituras concurrentes por partición y buckets (ADR-017, ADR-018; 2026-12-02)
 - Hecho y probado en local (`cargo test -p lance-service`, `go test ./lancego`, y
   `lancego/examples/concurrent` con `lance-cli` contra el bucket y DynamoDB): `replace_partitions`
