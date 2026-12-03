@@ -247,17 +247,22 @@ func (t *Table[T]) Stage(ctx context.Context, rows []T, opts InsertOptions) (*St
 	if err := WriteIPC(&buf, rows, batchRows); err != nil {
 		return nil, err
 	}
-	size := buf.Len()
+	return t.upload(ctx, batchID, buf.Bytes(), len(rows))
+}
+
+// upload puts an Arrow IPC stream of rows rows in staging for the batch.
+func (t *Table[T]) upload(ctx context.Context, batchID string, body []byte, rows int) (*StagedBatch, error) {
+	cfg := t.c.cfg
 	key := path.Join(cfg.StagingPrefix, t.def.Name, batchID, "part-0001.arrows")
-	if err := t.c.tr.putObject(ctx, cfg.Bucket, key, "application/vnd.apache.arrow.stream", buf.Bytes()); err != nil {
+	if err := t.c.tr.putObject(ctx, cfg.Bucket, key, "application/vnd.apache.arrow.stream", body); err != nil {
 		return nil, fmt.Errorf("lancego: uploading s3://%s/%s: %w", cfg.Bucket, key, err)
 	}
 	return &StagedBatch{
 		Table:   t.def.Name,
 		BatchID: batchID,
 		URIs:    []string{fmt.Sprintf("s3://%s/%s", cfg.Bucket, key)},
-		Rows:    len(rows),
-		Bytes:   size,
+		Rows:    rows,
+		Bytes:   len(body),
 	}, nil
 }
 

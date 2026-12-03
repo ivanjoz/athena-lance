@@ -229,6 +229,16 @@ pub fn is_partition_type(dt: &DataType) -> bool {
     matches!(dt, Boolean | Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64 | Utf8 | LargeUtf8 | Timestamp(_, _))
 }
 
+/// Whether a file column of type `file` can be written to a table column of type `table`: the
+/// same type, or that type dictionary-encoded (lancego sends string columns as
+/// dictionary<int32, utf8>; writes decode them, see `decode_dictionary`).
+pub fn wire_compatible(file: &DataType, table: &DataType) -> bool {
+    match file {
+        DataType::Dictionary(_, value) => value.as_ref() == table,
+        other => other == table,
+    }
+}
+
 /// Differences between an incoming file schema and the table schema, for SCHEMA_MISMATCH.
 /// Column order does not matter: writes take the columns by name.
 pub fn schema_diff(table: &Schema, file: &Schema) -> Vec<String> {
@@ -236,7 +246,7 @@ pub fn schema_diff(table: &Schema, file: &Schema) -> Vec<String> {
     for f in table.fields() {
         match file.field_with_name(f.name()) {
             Err(_) => diff.push(format!("missing column {}", f.name())),
-            Ok(g) if g.data_type() != f.data_type() => {
+            Ok(g) if !wire_compatible(g.data_type(), f.data_type()) => {
                 diff.push(format!("column {}: type {} in file, {} in table", f.name(), g.data_type(), f.data_type()))
             }
             Ok(g) if g.is_nullable() && !f.is_nullable() => {

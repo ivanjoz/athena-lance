@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/ipc"
+	"github.com/apache/arrow-go/v18/arrow/memory"
 )
 
 type Region string
@@ -180,13 +182,37 @@ func TestIPCRoundTripInBatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Release()
-	want, _ := SchemaOf[Sale]()
-	if !r.Schema().Equal(want) {
+
+	// The table schema, with the top-level string columns dictionary-encoded; the strings
+	// inside lists and structs stay utf8.
+	table, _ := SchemaOf[Sale]()
+	fields := table.Fields()
+	for i, f := range fields {
+		if f.Type.ID() == arrow.STRING {
+			fields[i].Type = dictString
+		}
+	}
+	if want := arrow.NewSchema(fields, nil); !r.Schema().Equal(want) {
 		t.Errorf("schema mismatch:\n%s\n%s", r.Schema(), want)
 	}
+
+	// Decoded, every batch is what ToRecord makes of its rows.
 	var total, batches int64
 	for r.Next() {
-		total += r.RecordBatch().NumRows()
+		got := r.RecordBatch()
+		start := int(total)
+		want, err := ToRecord(rows[start : start+int(got.NumRows())])
+		if err != nil {
+			t.Fatal(err)
+		}
+		for c := range got.NumCols() {
+			col := undict(t, got.Column(int(c)))
+			if !array.Equal(col, want.Column(int(c))) {
+				t.Errorf("batch %d column %s: %v, want %v", batches, got.ColumnName(int(c)), col, want.Column(int(c)))
+			}
+		}
+		want.Release()
+		total += got.NumRows()
 		batches++
 	}
 	if err := r.Err(); err != nil {
@@ -194,6 +220,78 @@ func TestIPCRoundTripInBatches(t *testing.T) {
 	}
 	if total != 15 || batches != 4 {
 		t.Errorf("rows=%d batches=%d, want 15 rows in 4 batches", total, batches)
+	}
+}
+
+// undict decodes a dictionary<_, utf8> array to utf8, as the service does; other arrays are
+// returned as they are.
+func undict(t *testing.T, a arrow.Array) arrow.Array {
+	t.Helper()
+	d, ok := a.(*array.Dictionary)
+	if !ok {
+		return a
+	}
+	values := d.Dictionary().(*array.String)
+	b := array.NewStringBuilder(memory.DefaultAllocator)
+	defer b.Release()
+	for i := range d.Len() {
+		if d.IsNull(i) {
+			b.AppendNull()
+		} else {
+			b.Append(values.Value(d.GetValueIndex(i)))
+		}
+	}
+	return b.NewArray()
+}
+
+// Repeated values travel once per batch; nodict keeps a column plain.
+func TestWireStringsAreDictionaries(t *testing.T) {
+	type row struct {
+		Cultivo string  `lance:"cultivo"`
+		Nota    *string `lance:"nota"`
+		Codigo  string  `lance:"codigo,nodict"`
+	}
+	rows := make([]row, 1000)
+	for i := range rows {
+		rows[i] = row{Cultivo: []string{"arandano", "frambuesa", "mora"}[i%3], Codigo: "c" + strconv.Itoa(i)}
+		if i%2 == 0 {
+			rows[i].Nota = ptr("ok")
+		}
+	}
+	var buf bytes.Buffer
+	if err := WriteIPC(&buf, rows, 400); err != nil {
+		t.Fatal(err)
+	}
+	r, err := ipc.NewReader(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Release()
+	if got := r.Schema().Field(2).Type; got.ID() != arrow.STRING {
+		t.Errorf("nodict column is %s, want utf8", got)
+	}
+	seen := 0
+	for r.Next() {
+		rec := r.RecordBatch()
+		cultivo := rec.Column(0).(*array.Dictionary)
+		if n := cultivo.Dictionary().Len(); n != 3 {
+			t.Errorf("batch %d: %d distinct cultivos in the dictionary, want 3", seen, n)
+		}
+		nota := rec.Column(1).(*array.Dictionary)
+		if nota.NullN() != int(rec.NumRows())/2 || nota.Dictionary().Len() != 1 {
+			t.Errorf("batch %d: nota has %d nulls and %d values in the dictionary", seen, nota.NullN(), nota.Dictionary().Len())
+		}
+		seen++
+	}
+	if err := r.Err(); err != nil || seen != 3 {
+		t.Fatalf("read %d batches: %v", seen, err)
+	}
+
+	type bad struct {
+		N int32 `lance:"n,nodict"`
+	}
+	if _, err := SchemaOf[bad](); err == nil {
+		t.Error("nodict on an integer column should be an error")
 	}
 }
 

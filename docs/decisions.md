@@ -502,3 +502,32 @@ S3 Express: `examples/concurrent -buckets 6` and Trino requests.
   6 cartillas; `SELECT count(*)` over the logical table read the 6 and returned 6,000 rows; Trino
   answered `information_schema.tables` with the single name, `IN (1002, 1004)` with both cartillas,
   and refused `zz_prueba_concurrencia_3`.
+
+## ADR-020: Strings travel dictionary-encoded — 2026-12-03
+
+- **Problem:** the Arrow IPC files lancego stages carry string columns as plain utf8, so a value
+  repeated in every row (a category, a state, a URL shared by the rows of one evaluation) is in the
+  file once per row. zstd shrinks that but the service still decodes and holds every copy.
+- **Decision:** lancego writes top-level `string` / `*string` columns as `dictionary<int32, utf8>`
+  in the staged files (`WriteIPC`), a new dictionary per record batch (an IPC replacement
+  dictionary, not a delta). The table schema (`SchemaOf`, create_table) stays utf8: the dictionary
+  is only the wire format. A column tagged `nodict` is sent plain; strings inside lists and structs
+  are always plain.
+- **Service:** `schema_diff` accepts a file column that is a dictionary of the table column's type
+  (`spec::wire_compatible`), and `read_source` casts it to the table type before writing. Any other
+  difference is still `SCHEMA_MISMATCH`.
+- **Rollout:** the service first. An older service rejects a dictionary column with
+  `SCHEMA_MISMATCH` (`type Dictionary(Int32, Utf8) in file, Utf8 in table`), so a lancego with this
+  change needs the service deployed.
+- **Measured** (synthetic, 500,000 rows, two repetitive text columns and one URL every 40 rows,
+  zstd): 8.2 MB plain, 2.1 MB with dictionaries. The Rust reader was checked against a file written
+  by arrow-go (`reads_a_lancego_file_with_dictionary_strings`).
+- **PartitionWriter:** the same encoder (`ipcEncoder`, record batches of at most 64 MB uncompressed)
+  is exposed as `Table.NewPartitionWriter()`, which encodes a partition by parts into one upload
+  file and sends it as one `replace_partitions`. The caller never holds the partition as `[]T`; the
+  hash is `DefaultHash` summed per `Write`, so the result is the same as `Save` of all the rows.
+- **Measured on smartberry evaluaciones** (cartilla 17008, week 2634, local `lance-cli`): 1,821,907
+  detail rows go up as 5.6 MB (9.2 MB plain) and 130,000 wide rows as 0.8 MB (5.7 MB plain). Holding
+  them as `[]T` for `Save` took 3.9 GB and 2.1 GB of Go heap; through `PartitionWriter` the whole sync
+  grows by ~275 MB, and with `GOMEMLIMIT=4096MiB` it peaks at 3.9 GB RSS. The service's
+  `replace_partitions` peaks at 1.3 GB RSS (23 s) and 0.8 GB (18 s).

@@ -1,6 +1,7 @@
 package lancego
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -339,17 +340,32 @@ func splitBatches[T any](parts []pendingPartition[T], maxRows int) [][]pendingPa
 // sendPartitions stages the rows of a batch (if any) and sends replace_partitions; with
 // wait it returns the committed status.
 func (t *Table[T]) sendPartitions(ctx context.Context, batch []pendingPartition[T], wait bool) (*BatchStatus, error) {
-	batchID := newBatchID() + t.batchSuffix
-	req := replacePartitionsRequest{Op: "replace_partitions", Table: t.def.Name, BatchID: batchID}
+	var writes []partitionWrite
 	var rows []T
 	for _, p := range batch {
-		req.Partitions = append(req.Partitions, p.write)
+		writes = append(writes, p.write)
 		if p.group != nil {
 			rows = append(rows, p.group.rows...)
 		}
 	}
+	var body []byte
 	if len(rows) > 0 {
-		staged, err := t.Stage(ctx, rows, InsertOptions{BatchID: batchID})
+		var buf bytes.Buffer
+		if err := WriteIPC(&buf, rows, t.c.cfg.BatchRows); err != nil {
+			return nil, err
+		}
+		body = buf.Bytes()
+	}
+	return t.sendWrites(ctx, writes, body, len(rows), wait)
+}
+
+// sendWrites stages body (the Arrow IPC stream of the rows of writes, nil to delete them) and
+// sends replace_partitions; with wait it returns the committed status.
+func (t *Table[T]) sendWrites(ctx context.Context, writes []partitionWrite, body []byte, rows int, wait bool) (*BatchStatus, error) {
+	batchID := newBatchID() + t.batchSuffix
+	req := replacePartitionsRequest{Op: "replace_partitions", Table: t.def.Name, BatchID: batchID, Partitions: writes}
+	if body != nil {
+		staged, err := t.upload(ctx, batchID, body, rows)
 		if err != nil {
 			return nil, err
 		}

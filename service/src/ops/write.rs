@@ -469,16 +469,29 @@ async fn read_source(app: &App, src: &Source, schema: &SchemaRef) -> Result<Opti
         }
         for b in reader {
             let b = b.map_err(|e| Error::api(code::BAD_REQUEST, format!("{uri}: {e}")))?;
-            // Same names and types, maybe in another order (update_schema appends new columns
-            // at the end): take them by name, with the table schema so field metadata matches.
-            let columns = schema.fields().iter().map(|f| b.column_by_name(f.name()).expect("checked by schema_diff").clone());
-            batches.push(RecordBatch::try_new(schema.clone(), columns.collect())?);
+            batches.push(to_table_schema(&b, schema)?);
         }
     }
     if batches.is_empty() {
         return Ok(None);
     }
     Ok(Some(concat_batches(schema, &batches)?))
+}
+
+/// A batch whose schema passed `schema_diff`, as the table schema: same names and types, maybe in
+/// another order (update_schema appends new columns at the end), so the columns are taken by name,
+/// with the table schema so field metadata matches. A dictionary-encoded column (lancego sends
+/// strings that way) is decoded to the table's type.
+fn to_table_schema(b: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
+    let columns = schema
+        .fields()
+        .iter()
+        .map(|f| {
+            let c = b.column_by_name(f.name()).expect("checked by schema_diff");
+            if c.data_type() == f.data_type() { Ok(c.clone()) } else { arrow::compute::cast(c, f.data_type()) }
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(RecordBatch::try_new(schema.clone(), columns)?)
 }
 
 fn sort(batch: &RecordBatch, sort_key: &[String]) -> Result<RecordBatch> {
@@ -771,6 +784,78 @@ mod tests {
             ],
         )
         .unwrap()
+    }
+
+    /// lancego sends strings as dictionary<int32, utf8>, a new dictionary per batch (an IPC
+    /// replacement dictionary): they pass the schema check and are written as the table's utf8.
+    #[test]
+    fn dictionary_strings_are_decoded_to_the_table_type() {
+        use arrow::array::{Array, DictionaryArray, StringArray};
+        use arrow::datatypes::Int32Type;
+        use arrow::ipc::writer::StreamWriter;
+
+        let table: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("cartilla_id", DataType::Int32, false),
+            Field::new("nota", DataType::Utf8, true),
+        ]));
+        let dict = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        let wire = Arc::new(Schema::new(vec![Field::new("nota", dict, true), Field::new("cartilla_id", DataType::Int32, false)]));
+        let batch = |notas: Vec<Option<&str>>| {
+            let ids = Int32Array::from((0..notas.len() as i32).collect::<Vec<_>>());
+            let notas: DictionaryArray<Int32Type> = notas.into_iter().collect();
+            RecordBatch::try_new(wire.clone(), vec![Arc::new(notas), Arc::new(ids)]).unwrap()
+        };
+        let mut bytes = Vec::new();
+        {
+            let mut w = StreamWriter::try_new(&mut bytes, &wire).unwrap();
+            w.write(&batch(vec![Some("alto"), None, Some("alto"), Some("bajo")])).unwrap();
+            w.write(&batch(vec![Some("medio"), Some("medio")])).unwrap();
+            w.finish().unwrap();
+        }
+
+        let reader = StreamReader::try_new(Cursor::new(bytes), None).unwrap();
+        assert!(crate::spec::schema_diff(&table, &reader.schema()).is_empty());
+        let mut notas = Vec::new();
+        for b in reader {
+            let b = to_table_schema(&b.unwrap(), &table).unwrap();
+            assert_eq!(b.schema(), table);
+            let col = b.column(1).as_any().downcast_ref::<StringArray>().unwrap();
+            notas.extend((0..col.len()).map(|i| col.is_valid(i).then(|| col.value(i).to_string())));
+        }
+        let want = [Some("alto"), None, Some("alto"), Some("bajo"), Some("medio"), Some("medio")];
+        assert_eq!(notas, want.map(|n| n.map(str::to_string)));
+
+        // A dictionary of another value type is still a mismatch.
+        let other = Schema::new(vec![
+            Field::new("cartilla_id", DataType::Int32, false),
+            Field::new("nota", DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Int64)), true),
+        ]);
+        assert_eq!(crate::spec::schema_diff(&table, &other).len(), 1);
+    }
+
+    /// The same with a file lancego (arrow-go) wrote: `LANCEGO_WRITE_TESTDATA=1 go test -run
+    /// TestWriteInteropFile` in lancego writes testdata/sales.arrows (3000 rows in batches of
+    /// 1024, zstd, string columns as dictionaries). Skipped when the file is not there.
+    #[test]
+    fn reads_a_lancego_file_with_dictionary_strings() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../lancego/testdata/sales.arrows");
+        let Ok(bytes) = std::fs::read(path) else { return };
+        let reader = StreamReader::try_new(Cursor::new(bytes), None).unwrap();
+        let table: SchemaRef = Arc::new(Schema::new(
+            reader
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| match f.data_type() {
+                    DataType::Dictionary(_, v) => f.as_ref().clone().with_data_type(v.as_ref().clone()),
+                    _ => f.as_ref().clone(),
+                })
+                .collect::<Vec<_>>(),
+        ));
+        assert!(reader.schema().fields().iter().any(|f| matches!(f.data_type(), DataType::Dictionary(..))));
+        assert!(crate::spec::schema_diff(&table, &reader.schema()).is_empty());
+        let rows: usize = reader.map(|b| to_table_schema(&b.unwrap(), &table).unwrap().num_rows()).sum();
+        assert_eq!(rows, 3000);
     }
 
     fn column_i64(b: &RecordBatch, name: &str) -> Vec<i64> {

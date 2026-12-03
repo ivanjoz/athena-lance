@@ -32,6 +32,13 @@ import (
 //     bloomfilter, label_list, ngram, inverted)
 //   - sort=<n>       position of the column in the table's sort key (1 = first)
 //   - compress=<c>   per-column compression hint for the service (e.g. zstd)
+//   - nodict         send this string column as plain utf8 (see below)
+//
+// String columns (string, *string) are utf8 in the table, but the files Save and Insert upload
+// carry them dictionary-encoded (dictionary<int32, utf8>, one dictionary per record batch):
+// repeated values travel once, which shrinks the file and the service's memory to read it. The
+// service decodes them back to utf8. A column of mostly distinct values (ids, free text) gains
+// nothing from it; nodict sends it plain.
 //
 // Untagged fields and fields tagged "-" are ignored. An untagged embedded struct has
 // its fields promoted, like encoding/json does.
@@ -70,11 +77,24 @@ type column struct {
 	field  arrow.Field
 	index  []int // reflect field index path from the row struct
 	append appender
+	// wire is the column as uploaded (WriteIPC): the field and appender above, or for a
+	// string column its dictionary-encoded form. Nil = the same as the table's.
+	wire *wireColumn
 }
+
+type wireColumn struct {
+	field  arrow.Field
+	append appender
+}
+
+// dictString is the type a string column is uploaded as.
+var dictString = &arrow.DictionaryType{IndexType: arrow.PrimitiveTypes.Int32, ValueType: arrow.BinaryTypes.String}
 
 // layout is everything derived from a row type's tags. Built once per type.
 type layout struct {
-	schema           *arrow.Schema
+	schema *arrow.Schema
+	// wireSchema is the schema of uploaded files: schema with string columns dictionary-encoded.
+	wireSchema       *arrow.Schema
 	columns          []column
 	sortKey          []string
 	indexes          []IndexSpec
@@ -115,6 +135,7 @@ func layoutOf(t reflect.Type) (*layout, error) {
 
 	l := &layout{fieldCompression: map[string]string{}}
 	arrowFields := make([]arrow.Field, len(fields))
+	wireFields := make([]arrow.Field, len(fields))
 	type sortCol struct {
 		pos  int
 		name string
@@ -123,6 +144,10 @@ func layoutOf(t reflect.Type) (*layout, error) {
 	sortPositions := map[int]string{}
 	for i, f := range fields {
 		arrowFields[i] = f.col.field
+		wireFields[i] = f.col.field
+		if f.col.wire != nil {
+			wireFields[i] = f.col.wire.field
+		}
 		l.columns = append(l.columns, f.col)
 		name := f.col.field.Name
 		if f.tag.sort > 0 {
@@ -144,6 +169,7 @@ func layoutOf(t reflect.Type) (*layout, error) {
 		l.sortKey = append(l.sortKey, s.name)
 	}
 	l.schema = arrow.NewSchema(arrowFields, nil)
+	l.wireSchema = arrow.NewSchema(wireFields, nil)
 
 	actual, _ := layouts.LoadOrStore(t, l)
 	return actual.(*layout), nil
@@ -154,6 +180,7 @@ type tagInfo struct {
 	index    IndexType
 	sort     int
 	compress string
+	nodict   bool
 }
 
 type taggedColumn struct {
@@ -210,12 +237,35 @@ func structColumns(t reflect.Type, prefix []int, where string) ([]taggedColumn, 
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, taggedColumn{
-			col: column{field: arrow.Field{Name: tag.name, Type: dt, Nullable: nullable}, index: path, append: app},
-			tag: tag,
-		})
+		col := column{field: arrow.Field{Name: tag.name, Type: dt, Nullable: nullable}, index: path, append: app}
+		switch {
+		case dt.ID() != arrow.STRING:
+			if tag.nodict {
+				return nil, fmt.Errorf("lancego: %s.%s: nodict is only for string columns", where, sf.Name)
+			}
+		case !tag.nodict:
+			// dt is utf8 only for a string or a *string.
+			col.wire = &wireColumn{field: arrow.Field{Name: tag.name, Type: dictString, Nullable: nullable}, append: dictStringAppender(sf.Type)}
+		}
+		out = append(out, taggedColumn{col: col, tag: tag})
 	}
 	return out, nil
+}
+
+// dictStringAppender appends a string or *string to a dictionary<int32, utf8> builder.
+func dictStringAppender(t reflect.Type) appender {
+	if t.Kind() == reflect.Pointer {
+		return func(b array.Builder, v reflect.Value) {
+			if v.IsNil() {
+				b.AppendNull()
+				return
+			}
+			_ = b.(*array.BinaryDictionaryBuilder).AppendString(v.Elem().String())
+		}
+	}
+	return func(b array.Builder, v reflect.Value) {
+		_ = b.(*array.BinaryDictionaryBuilder).AppendString(v.String())
+	}
 }
 
 func parseTag(raw, fieldName string) (tagInfo, error) {
@@ -252,6 +302,11 @@ func parseTag(raw, fieldName string) (tagInfo, error) {
 				return t, fmt.Errorf("compress needs a value")
 			}
 			t.compress = val
+		case "nodict":
+			if val != "" {
+				return t, fmt.Errorf("nodict takes no value")
+			}
+			t.nodict = true
 		default:
 			return t, fmt.Errorf("unknown tag option %q", key)
 		}

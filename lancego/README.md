@@ -126,6 +126,23 @@ table of the service can be named, including tables created after the function s
    or rejects it (`ErrBatchFailed`, wrapping the `*APIError`). `NoWait` sends asynchronous
    invocations instead; `Wait(batchID)` waits later.
 
+**A partition too big to hold as Go values** goes through `Table.NewPartitionWriter()`. Each
+`Write(rows)` encodes the rows straight into the upload file (zstd Arrow, strings as dictionaries)
+and adds them to the hash, so the caller can reuse or drop them; `Save(ctx, opts)` sends the file
+as one replace of the partition, one commit, exactly like `Save` of the same rows. Only the record
+batch being filled is uncompressed in memory: 1.8 million wide rows that take ~4 GB as a `[]T`
+upload as ~6 MB. Every row must be of the same partition (the first row picks it, and its bucket),
+the hash is `DefaultHash` (a table with `HashFunc` is refused), and a failed `Save` can be retried
+with the same file. `Abort` drops it.
+
+```go
+w, _ := tbl.NewPartitionWriter()
+for lote := range lotes {   // each lote is reused by the caller
+    if err := w.Write(lote); err != nil { ... }
+}
+res, err := w.Save(ctx, lancego.SaveOptions{})
+```
+
 Partitions are physical and indexed: the service adds a BITMAP index on every partition key (unless
 the table declares a BTREE/BITMAP on it), and Lance skips files only through scalar indexes. A query
 filtered by the partition keys reads only those partitions' files. `Compact` never merges files of a
@@ -236,6 +253,14 @@ skipped; untagged embedded structs have their fields promoted.
 | `index=<type>` | scalar index: `btree`, `bitmap`, `zonemap`, `bloomfilter`, `label_list`, `ngram`, `inverted` |
 | `sort=<n>` | position in the table sort key (1 = first; put low-cardinality columns first) |
 | `compress=<codec>` | per-column compression hint (e.g. `zstd`) |
+| `nodict` | upload this string column as plain utf8 instead of a dictionary (see below) |
+
+String columns (`string`, `*string`) are utf8 in the table, but the Arrow files `Save` and `Insert`
+upload carry them dictionary-encoded (`dictionary<int32, utf8>`, one dictionary per record batch of
+`Config.BatchRows`): a repeated value travels once. The service decodes them back to utf8 before
+writing (ADR-020). On 500,000 rows with three repetitive text columns the zstd file went from 8.2 MB
+to 2.1 MB. For a column of mostly distinct values (ids, free text) a dictionary only adds indices:
+tag it `nodict`. Strings inside lists and structs are always plain.
 
 ## Type mapping
 
