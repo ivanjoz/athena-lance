@@ -1094,4 +1094,29 @@ mod tests {
         assert_eq!(ds.unindexed_fragments("productor_id_bitmap").await.unwrap().len(), 0);
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    /// With the config create_table and compact store (control.rs `auto_cleanup_config`), the
+    /// partition writes themselves delete the old versions: they no longer pile up until a compact.
+    #[tokio::test]
+    async fn partition_writes_run_the_auto_cleanup() {
+        let dir = std::env::temp_dir().join(format!("lance-write-test-{}", uuid::Uuid::new_v4()));
+        let uri = dir.to_str().unwrap().to_string();
+        let empty = arrow::array::RecordBatchIterator::new(Vec::<std::result::Result<RecordBatch, _>>::new(), filial_schema());
+        let mut ds = Dataset::write(empty, &uri, None).await.unwrap();
+        // Every 5 commits, remove everything but the newest versions (retention of 0 hours).
+        let config = crate::ops::control::auto_cleanup_config(5, 0);
+        ds.update_config(config.iter().map(|(k, v)| (*k, v.as_str()))).await.unwrap();
+        for round in 0..24 {
+            ds = replace(&ds, round % 3 + 1, 10 + round).await.unwrap().0;
+        }
+        let commits = ds.version().version;
+        let versions = ds.count_versions().await.unwrap();
+        assert!(commits > 24, "{commits}");
+        assert!(versions <= 6, "{versions} versions kept of {commits}");
+        // The data is intact: the last replace of each partition.
+        assert_eq!(count(&ds, "filial_id = 1").await, 31);
+        assert_eq!(count(&ds, "filial_id = 2").await, 32);
+        assert_eq!(count(&ds, "filial_id = 3").await, 33);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

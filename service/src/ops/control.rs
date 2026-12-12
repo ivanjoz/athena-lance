@@ -19,7 +19,7 @@ use crate::app::{App, arrow_schema, load_spec};
 use crate::error::{Error, Result, code};
 use crate::ledger::{BatchRecord, PartitionRecord};
 use crate::ops::buckets;
-use crate::ops::info::{self, TableInfo};
+use crate::ops::info::{self, TableInfo, TableSummary};
 use crate::protocol::{BatchRef, CreateTable, TableInfoReq, TableRef};
 use crate::spec::{SPEC_CONFIG_KEY, TableSpec, schema_diff, validate, validate_table_name};
 
@@ -29,7 +29,8 @@ const COMPRESSION_META: &str = "lance-encoding:compression";
 #[derive(Debug, Serialize)]
 pub struct CreateTableResult {
     pub created: bool,
-    pub table: TableInfo,
+    /// Version, columns and spec only: table_info has files, versions, indexes and operations.
+    pub table: TableSummary,
 }
 
 pub async fn create_table(app: &App, req: CreateTable) -> Result<CreateTableResult> {
@@ -49,8 +50,8 @@ async fn create_unregistered(app: &App, req: &CreateTable, schema: Arc<Schema>, 
     if req.if_not_exists {
         match app.open(&req.table).await {
             Ok(ds) if load_spec(&ds)? == spec && schema_diff(&arrow_schema(&ds), &schema).is_empty() => {
-                let info = info::table_info(app, &ds, &req.table, false).await?;
-                return Ok(CreateTableResult { created: false, table: info });
+                let table = info::table_summary(app, &ds, &req.table)?;
+                return Ok(CreateTableResult { created: false, table });
             }
             Ok(_) => {} // the locked path reports the mismatch
             Err(Error::Api(e)) if e.code == code::TABLE_NOT_FOUND => {}
@@ -103,8 +104,7 @@ pub async fn create_locked(
             let current = load_spec(&ds)?;
             let diff = schema_diff(&arrow_schema(&ds), &schema);
             if current == spec && diff.is_empty() && if_not_exists {
-                let info = info::table_info(app, &ds, table, false).await?;
-                return Ok(CreateTableResult { created: false, table: info });
+                return Ok(CreateTableResult { created: false, table: info::table_summary(app, &ds, table)? });
             }
             let details = serde_json::json!({ "schema_diff": diff, "current_spec": current, "requested_spec": spec });
             let msg = if if_not_exists {
@@ -127,8 +127,8 @@ pub async fn create_locked(
     let empty = RecordBatchIterator::new(Vec::<std::result::Result<RecordBatch, _>>::new(), schema.clone());
     let mut ds = Dataset::write(empty, &app.cfg.table_uri(table), Some(params)).await?;
     store_spec(&mut ds, &spec).await?;
-    let info = info::table_info(app, &ds, table, false).await?;
-    Ok(CreateTableResult { created: true, table: info })
+    ensure_auto_cleanup(app, &mut ds).await?;
+    Ok(CreateTableResult { created: true, table: info::table_summary(app, &ds, table)? })
 }
 
 /// Saves the spec in the dataset config (a commit of its own).
@@ -136,6 +136,30 @@ pub async fn store_spec(ds: &mut Dataset, spec: &TableSpec) -> Result<()> {
     let spec_json = serde_json::to_string(spec).map_err(anyhow::Error::from)?;
     ds.update_config([(SPEC_CONFIG_KEY, spec_json.as_str())]).await?;
     Ok(())
+}
+
+/// Lance config keys of the auto cleanup a commit runs (lance dataset/cleanup.rs
+/// `build_cleanup_policy`): every `interval` versions, delete the ones older than `older_than`.
+const AUTO_CLEANUP_INTERVAL: &str = "lance.auto_cleanup.interval";
+const AUTO_CLEANUP_OLDER_THAN: &str = "lance.auto_cleanup.older_than";
+
+/// The auto cleanup config the service wants on every table, from `service.auto_cleanup_interval`
+/// and `service.version_retention_hours`. An interval of 0 is stored as is: Lance then skips it.
+pub fn auto_cleanup_config(interval: u64, retention_hours: u64) -> [(&'static str, String); 2] {
+    [(AUTO_CLEANUP_INTERVAL, interval.to_string()), (AUTO_CLEANUP_OLDER_THAN, format!("{retention_hours}h"))]
+}
+
+/// Stores the auto cleanup config in the table if it differs (a commit of its own, so only when
+/// needed). create_table sets it on new tables; compact brings existing ones up to date. Returns
+/// whether it committed.
+pub async fn ensure_auto_cleanup(app: &App, ds: &mut Dataset) -> Result<bool> {
+    let wanted = auto_cleanup_config(app.cfg.service.auto_cleanup_interval, app.cfg.service.version_retention_hours);
+    let config = &ds.manifest().config;
+    if wanted.iter().all(|(k, v)| config.get(*k) == Some(v)) {
+        return Ok(false);
+    }
+    ds.update_config(wanted.iter().map(|(k, v)| (*k, v.as_str()))).await?;
+    Ok(true)
 }
 
 /// Copies the spec's per-column codecs into the field metadata Lance reads.
@@ -230,4 +254,18 @@ pub async fn list_files(app: &App, prefix: &str) -> Result<Vec<(Path, u64)>> {
     let prefix = Path::from(prefix);
     let items: Vec<_> = app.store.list(Some(&prefix)).try_collect().await?;
     Ok(items.into_iter().map(|m| (m.location, m.size)).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_cleanup_config_is_what_lance_parses() {
+        let config = auto_cleanup_config(100, 24);
+        assert_eq!(config[0], (AUTO_CLEANUP_INTERVAL, "100".to_string()));
+        assert_eq!(config[1], (AUTO_CLEANUP_OLDER_THAN, "24h".to_string()));
+        // Lance reads older_than with humantime (dataset/cleanup.rs build_cleanup_policy).
+        assert_eq!(humantime::parse_duration(&config[1].1).unwrap(), std::time::Duration::from_secs(24 * 3600));
+    }
 }

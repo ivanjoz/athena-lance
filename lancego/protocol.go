@@ -161,9 +161,13 @@ type CompactResult struct {
 	// Spec indexes this call built (ones not built yet, e.g. after an UpdateSchema that failed
 	// mid-way).
 	IndexesBuilt []string `json:"indexes_built"`
-	Cleanup      struct {
-		OldVersionsRemoved int64 `json:"old_versions_removed"`
-		BytesRemoved       int64 `json:"bytes_removed"`
+	// Old versions removed after the compaction, once the table lock is released. Error is set
+	// when that cleanup failed: the compaction is committed anyway, and the next compact or the
+	// writers' auto cleanup retries it.
+	Cleanup struct {
+		OldVersionsRemoved int64  `json:"old_versions_removed"`
+		BytesRemoved       int64  `json:"bytes_removed"`
+		Error              string `json:"error,omitempty"`
 	} `json:"cleanup"`
 	AlreadyApplied bool `json:"already_applied"`
 }

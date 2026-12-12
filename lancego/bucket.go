@@ -294,6 +294,9 @@ func (t *Table[T]) compactBuckets(ctx context.Context, opts CompactOptions) (*Co
 		out.More = out.More || r.More
 		out.Cleanup.OldVersionsRemoved += r.Cleanup.OldVersionsRemoved
 		out.Cleanup.BytesRemoved += r.Cleanup.BytesRemoved
+		if r.Cleanup.Error != "" {
+			out.Cleanup.Error = r.Cleanup.Error
+		}
 		for _, name := range r.IndexesBuilt {
 			if !slices.Contains(out.IndexesBuilt, name) {
 				out.IndexesBuilt = append(out.IndexesBuilt, name)

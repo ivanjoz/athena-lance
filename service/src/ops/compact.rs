@@ -13,8 +13,10 @@
 //! would undo the layout that lets a query read only its partitions' files. For them `compact`
 //! only cleans up old versions.
 //!
-//! After compacting, versions older than `service.version_retention_hours` are cleaned up,
-//! which is what actually deletes the replaced files.
+//! After compacting, and after releasing the lock, versions older than
+//! `service.version_retention_hours` are cleaned up, which is what actually deletes the replaced
+//! files. Compact also stores the auto cleanup config (`service.auto_cleanup_interval`) in tables
+//! that lack it, so their writers keep removing old versions between compactions.
 
 use std::ops::Range;
 
@@ -29,6 +31,7 @@ use crate::app::{App, load_spec};
 use crate::error::{Error, Result, code};
 use crate::ledger::{self, BatchRecord};
 use crate::protocol::Compact;
+use crate::ops::control::ensure_auto_cleanup;
 use crate::ops::write::ensure_indexes;
 use crate::spec::TableSpec;
 
@@ -154,6 +157,9 @@ pub struct CompactResult {
 pub struct Cleanup {
     pub old_versions_removed: u64,
     pub bytes_removed: u64,
+    /// Why the cleanup failed; the compaction itself is committed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 pub async fn compact(app: &App, req: Compact) -> Result<CompactResult> {
@@ -165,7 +171,28 @@ pub async fn compact(app: &App, req: Compact) -> Result<CompactResult> {
     let lock = app.lock(&req.table, &req.operation_id, "compact").await?;
     let result = compact_locked(app, &req, &mut ds, limits, &lock).await;
     lock.release().await;
-    result
+    let mut result = result?;
+    if !result.already_applied {
+        result.cleanup = cleanup(app, &req.table, &ds).await;
+    }
+    Ok(result)
+}
+
+/// Deletes the versions past the retention and the files only they reference, after the lock is
+/// released: with thousands of versions it took minutes, and holding the lock meanwhile made
+/// every writer of the table wait (TABLE_BUSY). Lance's cleanup is safe next to writers: it keeps
+/// the versions inside the retention and files no manifest references yet (a write in progress).
+/// The compaction is already committed, so a failed cleanup is reported, not raised; the next
+/// compact or the writers' auto cleanup retries it.
+async fn cleanup(app: &App, table: &str, ds: &Dataset) -> Cleanup {
+    let retention = chrono::Duration::hours(app.cfg.service.version_retention_hours as i64);
+    match ds.cleanup_old_versions(retention, None, None).await {
+        Ok(stats) => Cleanup { old_versions_removed: stats.old_versions, bytes_removed: stats.bytes_removed, error: None },
+        Err(e) => {
+            tracing::error!(table, error = %e, "cleanup of old versions failed; the compaction is committed");
+            Cleanup { error: Some(e.to_string()), ..Default::default() }
+        }
+    }
 }
 
 async fn compact_locked(
@@ -225,8 +252,9 @@ async fn compact_locked(
         };
         lock.check()?;
         let indexes_built = ensure_indexes(ds, &spec, app.cfg.compaction.max_index_segments).await?;
-        let retention = chrono::Duration::hours(app.cfg.service.version_retention_hours as i64);
-        let stats = ds.cleanup_old_versions(retention, None, None).await?;
+        // Tables created before the auto cleanup existed get it here.
+        lock.check()?;
+        ensure_auto_cleanup(app, ds).await?;
         Ok::<_, Error>(CompactResult {
             operation_id: req.operation_id.clone(),
             limits,
@@ -238,7 +266,7 @@ async fn compact_locked(
             files_added: metrics.files_added,
             more,
             indexes_built,
-            cleanup: Cleanup { old_versions_removed: stats.old_versions, bytes_removed: stats.bytes_removed },
+            cleanup: Cleanup::default(), // filled by `compact` once the lock is released
             already_applied: false,
         })
     };

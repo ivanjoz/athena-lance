@@ -79,13 +79,14 @@ async fn update_locked(
     let mut ds = match app.open(table).await {
         Ok(ds) => ds,
         Err(Error::Api(e)) if e.code == code::TABLE_NOT_FOUND && create_if_missing => {
-            let created = control::create_locked(app, table, schema, spec, false).await?;
+            control::create_locked(app, table, schema, spec, false).await?;
+            let ds = app.open(table).await?;
             return Ok(UpdateSchemaResult {
                 created: true,
                 changed: true,
                 changes: SchemaChanges::default(),
                 indexes_dropped: vec![],
-                table: created.table,
+                table: info::table_info(app, &ds, table, false).await?,
             });
         }
         Err(e) => return Err(e),

@@ -3692,6 +3692,7 @@ dependencies = [
  "form_urlencoded",
  "futures",
  "http 1.5.0",
+ "humantime",
  "lambda_runtime",
  "lance",
  "lance-file",

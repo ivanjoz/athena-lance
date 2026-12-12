@@ -73,7 +73,17 @@ pub struct ServiceCfg {
     #[serde(default = "default_index_lock_wait_seconds")]
     pub index_lock_wait_seconds: u64,
     pub version_retention_hours: u64,
+    /// Every this many commits, the committing writer deletes the versions older than
+    /// `version_retention_hours` (Lance's auto cleanup, stored in each table's config by
+    /// create_table and compact). Without it versions only went away on `compact`, and a table
+    /// written every few minutes piled up thousands of them; 0 turns it off.
+    #[serde(default = "default_auto_cleanup_interval")]
+    pub auto_cleanup_interval: u64,
     pub batch_ttl_days: u64,
+}
+
+fn default_auto_cleanup_interval() -> u64 {
+    100
 }
 
 #[derive(Debug, Clone, Deserialize)]

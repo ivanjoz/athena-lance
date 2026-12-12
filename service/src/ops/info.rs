@@ -16,10 +16,13 @@ use std::sync::Arc;
 
 use arrow::array::{Array, RecordBatch};
 use arrow::compute::{SortOptions, sort_to_indices};
+use arrow::datatypes::Schema;
 use futures::{StreamExt, TryStreamExt};
 use lance::Dataset;
 use lance::deps::datafusion::scalar::ScalarValue;
 use lance::index::DatasetIndexExt;
+use lance_table::io::commit::{ManifestNamingScheme, VERSIONS_DIR};
+use object_store::path::Path;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -222,7 +225,7 @@ pub async fn table_info(app: &App, ds: &Dataset, table: &str, detail: bool) -> R
     let data_prefix = format!("{}/{table}.lance/data", app.cfg.storage.tables_prefix);
     let (rows, versions, indices, lock, writers, recent, registry, objects) = futures::try_join!(
         async { Ok(ds.count_rows(None).await? as u64) },
-        async { Ok(ds.versions().await?) },
+        list_versions(app, table),
         async { Ok(ds.load_indices().await?) },
         lock::read(&app.store, &lock_path),
         app.leases.list(table, plock::WRITER_PREFIX),
@@ -274,15 +277,9 @@ pub async fn table_info(app: &App, ds: &Dataset, table: &str, detail: bool) -> R
 
     // Versions.
     let retention_hours = app.cfg.service.version_retention_hours;
-    let cutoff = chrono::Utc::now() - chrono::Duration::hours(retention_hours as i64);
+    let cutoff = (chrono::Utc::now() - chrono::Duration::hours(retention_hours as i64)).timestamp();
     let latest = version.version;
-    let versions = Versions {
-        count: versions.len(),
-        oldest: versions.iter().map(|v| v.version).min().unwrap_or(latest),
-        oldest_time: versions.iter().map(|v| v.timestamp.timestamp()).min().unwrap_or(0),
-        retention_hours,
-        cleanup_eligible: versions.iter().filter(|v| v.version != latest && v.timestamp < cutoff).count(),
-    };
+    let versions = versions_summary(&versions, latest, cutoff, retention_hours);
 
     // Indexes.
     let fragment_ids: HashSet<u32> = fragments.iter().map(|f| f.id as u32).collect();
@@ -359,11 +356,7 @@ pub async fn table_info(app: &App, ds: &Dataset, table: &str, detail: bool) -> R
         storage_version: ds.manifest().data_storage_format.version.to_string(),
         rows,
         deleted_rows,
-        columns: schema
-            .fields()
-            .iter()
-            .map(|f| Column { name: f.name().clone(), data_type: f.data_type().to_string(), nullable: f.is_nullable() })
-            .collect(),
+        columns: columns(&schema),
         spec,
         files,
         storage,
@@ -374,6 +367,85 @@ pub async fn table_info(app: &App, ds: &Dataset, table: &str, detail: bool) -> R
         operations,
         detail,
     })
+}
+
+/// Every version of the table as (number, unix seconds its manifest was written), from one
+/// listing of `_versions/`. `Dataset::versions` reads every manifest instead, one after another:
+/// with ~11,000 versions that took longer than the control function's 120 s, and create_table
+/// (which answered with this info) timed out on every write of the table.
+async fn list_versions(app: &App, table: &str) -> Result<Vec<(u64, i64)>> {
+    let prefix = Path::from(format!("{}/{table}.lance/{VERSIONS_DIR}", app.cfg.storage.tables_prefix));
+    let objects: Vec<_> = app.store.list(Some(&prefix)).try_collect().await?;
+    Ok(objects
+        .iter()
+        .filter_map(|o| Some((manifest_version(o.location.filename()?)?, o.last_modified.timestamp())))
+        .collect())
+}
+
+/// The version a `_versions/` file name stands for, in either Lance naming scheme. Detached
+/// manifests ("d…") and other files give None: they are not part of the history.
+fn manifest_version(name: &str) -> Option<u64> {
+    ManifestNamingScheme::detect_scheme(name)?.parse_version(name)
+}
+
+/// Count, oldest and cleanup-eligible versions. `cutoff` is the unix time before which a version
+/// is past the retention; the current version is never eligible.
+fn versions_summary(versions: &[(u64, i64)], latest: u64, cutoff: i64, retention_hours: u64) -> Versions {
+    Versions {
+        count: versions.len(),
+        oldest: versions.iter().map(|v| v.0).min().unwrap_or(latest),
+        oldest_time: versions.iter().map(|v| v.1).min().unwrap_or(0),
+        retention_hours,
+        cleanup_eligible: versions.iter().filter(|(v, t)| *v != latest && *t < cutoff).count(),
+    }
+}
+
+/// What create_table answers: read from the opened version alone, with no listing, ledger read
+/// or index load. Clients call create_table if_not_exists before every write, so its cost must
+/// not grow with the table's history (table_info has the rest).
+#[derive(Debug, Serialize)]
+pub struct TableSummary {
+    pub table: String,
+    pub uri: String,
+    pub version: u64,
+    pub version_time: i64,
+    pub storage_version: String,
+    pub rows: u64,
+    pub fragments: usize,
+    pub columns: Vec<Column>,
+    pub spec: TableSpec,
+}
+
+pub fn table_summary(app: &App, ds: &Dataset, table: &str) -> Result<TableSummary> {
+    let fragments = ds.get_fragments();
+    let rows: u64 = fragments
+        .iter()
+        .map(|f| {
+            let m = f.metadata();
+            let deleted = m.deletion_file.as_ref().and_then(|d| d.num_deleted_rows).unwrap_or(0);
+            m.physical_rows.unwrap_or(0).saturating_sub(deleted) as u64
+        })
+        .sum();
+    let version = ds.version();
+    Ok(TableSummary {
+        table: table.into(),
+        uri: app.cfg.table_uri(table),
+        version: version.version,
+        version_time: version.timestamp.timestamp(),
+        storage_version: ds.manifest().data_storage_format.version.to_string(),
+        rows,
+        fragments: fragments.len(),
+        columns: columns(&arrow_schema(ds)),
+        spec: load_spec(ds)?,
+    })
+}
+
+fn columns(schema: &Schema) -> Vec<Column> {
+    schema
+        .fields()
+        .iter()
+        .map(|f| Column { name: f.name().clone(), data_type: f.data_type().to_string(), nullable: f.is_nullable() })
+        .collect()
 }
 
 /// Scans the partition and sort columns of every fragment.
@@ -516,5 +588,40 @@ fn scalar_json(v: &ScalarValue) -> Value {
         ScalarValue::Boolean(Some(x)) => (*x).into(),
         ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) => s.clone().into(),
         other => other.to_string().into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_version_reads_both_naming_schemes() {
+        let base = Path::from("t.lance");
+        for scheme in [ManifestNamingScheme::V1, ManifestNamingScheme::V2] {
+            let path = scheme.manifest_path(&base, 11080);
+            assert_eq!(manifest_version(path.filename().unwrap()), Some(11080), "{scheme:?}");
+        }
+        assert_eq!(manifest_version("d1234567890.manifest"), None);
+        assert_eq!(manifest_version("11080.txn"), None);
+    }
+
+    #[test]
+    fn versions_summary_counts_only_old_non_current_versions() {
+        // (version, written at): the cutoff is 100, the current version is 4.
+        let versions = [(3, 90), (1, 10), (4, 95), (2, 150)];
+        let s = versions_summary(&versions, 4, 100, 24);
+        assert_eq!(s.count, 4);
+        assert_eq!(s.oldest, 1);
+        assert_eq!(s.oldest_time, 10);
+        assert_eq!(s.retention_hours, 24);
+        // 1 and 3 are past the cutoff; 4 is too, but it is the current version.
+        assert_eq!(s.cleanup_eligible, 2);
+    }
+
+    #[test]
+    fn versions_summary_of_an_empty_listing() {
+        let s = versions_summary(&[], 7, 100, 24);
+        assert_eq!((s.count, s.oldest, s.oldest_time, s.cleanup_eligible), (0, 7, 0, 0));
     }
 }

@@ -50,3 +50,7 @@ toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
 uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+# The duration parser Lance reads `lance.auto_cleanup.older_than` with (already in the lock file).
+humantime = "2.4"

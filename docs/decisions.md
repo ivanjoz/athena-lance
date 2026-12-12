@@ -183,7 +183,17 @@ skipped, and the ledger records hash + `parquet_id` + `records_updated` per part
     columns, plus overlapping ranges per column (pruning quality) and how many fragments each
     partition spans.
 - **`compact`** also runs `cleanup_old_versions(version_retention_hours)`, which is what deletes
-  replaced files.
+  replaced files. It runs after the table lock is released (Lance's cleanup is safe next to
+  writers), so a long cleanup no longer makes writers wait; a failed cleanup is reported in
+  `cleanup.error` and does not undo the compaction.
+- **Auto cleanup (2026-12):** create_table, and compact for older tables, store
+  `lance.auto_cleanup.interval = service.auto_cleanup_interval` (default 100) and
+  `lance.auto_cleanup.older_than = <version_retention_hours>h` in the table config. Every 100th
+  commit, the writer deletes the versions past the retention. Before, versions only went away on
+  `compact`; tables written every few minutes and never compacted reached ~11,000 versions.
+- **`table_info` counts versions from one listing of `_versions/`** (number and write time of each
+  manifest), not `Dataset::versions`, which reads every manifest one after another. With ~11,000
+  versions that read took longer than the control function's 120 s timeout.
 - **Verified 2026-10-22 with `lance-cli` against S3 Express + DynamoDB** (Go example `examples/sales`):
   - create_table: 4 indexes built on the first write.
   - Save of 6 partitions / 3000 rows: one commit.
@@ -397,7 +407,10 @@ Analysis and measurements: `docs/escrituras-concurrentes-y-costo-de-indices.md`.
 - **`compact`** also builds spec indexes not built yet (`indexes_built`).
 - **`create_table` if_not_exists** answers without the lock when the table exists with the same spec
   and schema (reading a version is safe during a commit); a mismatch or a missing table takes the
-  lock. `create_table` and `drop_table` wait `service.control_lock_wait_seconds` (default 60) so they
+  lock. Its `table` is a summary read from the opened version alone (version, rows, fragments,
+  columns, spec): clients call it before every write, so its cost must not grow with the table's
+  history. It used to be the full `table_info`, whose version listing timed out on a table with
+  ~11,000 versions and failed every write of that table (2026-11-25 → 2026-12-11). `create_table` and `drop_table` wait `service.control_lock_wait_seconds` (default 60) so they
   answer TABLE_BUSY before the control function's timeout.
 - **Cost accepted:** deleted fragments leave stale zones in a zone map (filtered out against the live
   fragments at query time) until the index is retrained.
